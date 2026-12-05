@@ -1,4 +1,5 @@
 /* Copyright (C) 2016+ AzerothCore, GNU AGPL v3. */
+#include "AscensionBattlegroundCombat.h"
 #include "AscensionStarcaller.h"
 #include "AscensionStarcallerData.h"
 #include "ObjectAccessor.h"
@@ -237,7 +238,7 @@ class starcaller_spells : public AllSpellScript
         if ((info->Id == 804995 || info->Id == 801401) && player->HasAura(805524))
             factor *= 1.5f;
         if (info->Id == 804995 && player->HasAura(574360))
-            factor *= 2;
+            factor *= 1.0f + Amount(574360, EFFECT_0, player) / 100.0f;
         if (hit.crit && info->Id == 804995 && player->HasAura(504694))
             factor *= 1.1f;
         if (hit.crit && player->HasAura(504003) && Any(info, {801990, 575030}))
@@ -252,7 +253,8 @@ class starcaller_spells : public AllSpellScript
                 factor *= 2;
             if (Named(info, 800370) && hit.damage < 0)
             {
-                int32 bonus = int32(target->GetMaxHealth() * .05f);
+                int32 bonus = int32(std::max<long long>(0, std::llround(double(target->GetMaxHealth()) * 0.05 *
+                    double(AscensionBattlegroundCombat::UnscaledFactor(player, target, info, true)))));
                 hit.damage -= bonus;
                 hit.damageBeforeTakenMods -= bonus;
             }
@@ -275,14 +277,14 @@ class starcaller_spells : public AllSpellScript
                 FireBarrageFlurry(player, target);
             if (id == 800507 && player->HasAura(503584))
                 Cast(player, player, 503585);
-            if (Any(info, {680220, 801127, 800497, 680703}))
+            if (Any(info, {680220, 801127, 800497, 680703, 563725}))
                 Stars(player, target, (Named(info, 680703) && player->HasAura(680708)) ? 2 : 1);
             if (Named(info, 680220) && spell->GetScriptValue(800386))
                 Stars(player, target, 2);
             if (Named(info, 801978) && spell->GetScriptValue(800386) && player->HasAura(500205))
                 Cast(player, target, 561122);
             if (Named(info, 800496))
-                Mana(player, player->GetMaxPower(POWER_MANA) / 10 + 20, 562714);
+                Cast(player, player, 562714);
             if (Named(info, 801181))
                 Mana(player, player->GetMaxPower(POWER_MANA) / 50, 805989);
             if (Named(info, 805508))
@@ -398,7 +400,8 @@ class starcaller_spells : public AllSpellScript
             if (Named(info, 575030))
             {
                 Reduce(player, 575030, INT32_MAX);
-                for (Unit* enemy : Nearby(player, 30))
+                float const radius = sSpellMgr->AssertSpellInfo(680803)->Effects[EFFECT_0].CalcRadius(player);
+                for (Unit* enemy : Nearby(player, radius))
                     if (player->IsValidAttackTarget(enemy) && player->IsInCombatWith(enemy))
                         StartConsume(player, enemy);
             }

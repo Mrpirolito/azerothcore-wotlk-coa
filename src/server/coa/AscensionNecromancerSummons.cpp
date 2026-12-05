@@ -41,6 +41,11 @@ bool InReach(Creature const* minion, Unit const* target)
     return !Ranged(minion->GetEntry()) ||
            (minion->IsWithinDistInMap(target, 40.0f) && minion->IsWithinLOSInMap(target));
 }
+bool AggressiveTarget(Player const* player, Creature const* minion, Unit const* unit)
+{
+    return unit && player->IsValidAttackTarget(unit) && player->IsHostileTo(unit) && unit->IsHostileTo(player) &&
+           InReach(minion, unit) && minion->IsWithinLOSInMap(unit);
+}
 bool Follows(uint32 entry)
 {
     return !Stationary(entry) && entry != 523032 && entry != 542065;
@@ -134,21 +139,6 @@ uint32 AttackSpell(uint32 entry)
         return 801513;
     default:
         return 0;
-    }
-}
-void Evict(Player* player, int32 needed)
-{
-    auto& minions = State(player).minions;
-    while (int32(Capacity(player)) - Used(player) < needed)
-    {
-        auto oldest = std::find_if(minions.begin(), minions.end(),
-                                   [](MinionRecord const& row) { return row.cost != 0; });
-        if (oldest == minions.end())
-            return;
-        ObjectGuid guid = oldest->guid;
-        minions.erase(oldest);
-        if (Creature* unit = ObjectAccessor::GetCreature(*player, guid))
-            unit->DespawnOrUnsummon();
     }
 }
 }
@@ -476,7 +466,7 @@ void Order(Player* player, Unit* target, uint32 spell)
     for (Creature* minion : Minions(player))
     {
         if (!Responds(minion->GetEntry(), spell) || !minion->IsWithinDistInMap(target, 60.0f) ||
-            !minion->IsWithinLOSInMap(target))
+            !minion->IsWithinLOSInMap(target, VMAP::ModelIgnoreFlags::M2))
             continue;
         minion->AI()->SetGUID(target->GetGUID(), 1);
         minion->AI()->SetData(1, spell);
@@ -621,6 +611,15 @@ class npc_ascension_necromancer : public ScriptedAI
         if (key == 1)
             _command = value;
     }
+    void MoveInLineOfSight(Unit* who) override
+    {
+        Player* player = Owner(me);
+        if (!player || me->IsEngaged() || !me->HasReactState(REACT_AGGRESSIVE) || Pacified(player) ||
+            Stationary(me->GetEntry()) || me->GetEntry() == 523032)
+            return;
+        if (AggressiveTarget(player, me, who) && me->CanStartAttack(who))
+            AttackStart(who);
+    }
     void AttackStart(Unit* target) override
     {
         Player* player = Owner(me);
@@ -681,7 +680,9 @@ class npc_ascension_necromancer : public ScriptedAI
             return;
         if (_command == 504316)
         {
-            if (!target->IsImmuneToForcedMovement())
+            if (!target->IsImmuneToForcedMovement() &&
+                !target->m_spellImmune[IMMUNITY_EFFECT].count(SPELL_EFFECT_PULL_TOWARDS) &&
+                !target->IsImmunedToSpellEffect(sSpellMgr->GetSpellInfo(800043), EFFECT_1, me))
                 target->GetMotionMaster()->MoveJump(me->GetPosition(), 24.0f, 8.0f);
             Cast(me, target, 800043);
             return;
@@ -746,7 +747,8 @@ class npc_ascension_necromancer : public ScriptedAI
             Cast(me, target, 801518);
             break;
         case 50076:
-            Cast(me, target, 801516);
+            if (_command == 504319)
+                Cast(me, target, 801516);
             break;
         case 50323:
             Cast(me, target, 822074);
@@ -812,8 +814,7 @@ class npc_ascension_necromancer : public ScriptedAI
                         target = *player->getAttackers().begin();
                     if (!target && player->HasAura(500982))
                         for (Unit* unit : Nearby(me, 20.0f))
-                            if (player->IsValidAttackTarget(unit) && player->IsHostileTo(unit) &&
-                                me->IsWithinLOSInMap(unit))
+                            if (AggressiveTarget(player, me, unit))
                             {
                                 target = unit;
                                 break;

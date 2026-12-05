@@ -7,6 +7,7 @@
 #include "SpellAuras.h"
 #include "SpellMgr.h"
 #include "SpellScript.h"
+#include "WorldPacket.h"
 #include <algorithm>
 #include <limits>
 #include <vector>
@@ -114,6 +115,17 @@ void ResetChromaticShard(Player* player)
                 if (uint32 category = shard->GetCategory())
                     player->RemoveCategoryCooldown(category);
         }
+}
+
+void SyncChromaticShardClientCooldown(Player* player, uint32 shardRank)
+{
+    player->SendClearCooldown(shardRank, player);
+    if (uint32 const remaining = player->GetSpellCooldownDelay(shardRank))
+    {
+        WorldPacket data;
+        player->BuildCooldownPacket(data, SPELL_COOLDOWN_FLAG_NONE, shardRank, remaining);
+        player->SendDirectMessage(&data);
+    }
 }
 
 void EruptInfiniteKeeper(Player* player, Unit* target)
@@ -278,9 +290,15 @@ class aura_ascension_ahead_of_the_game : public AuraScript
 
     bool Check(ProcEventInfo& event)
     {
-        return SecondaryChronomancer(GetTarget()) && event.GetActor() == GetTarget() &&
-            ((event.GetDamageInfo() && event.GetDamageInfo()->GetDamage()) ||
-                (event.GetHealInfo() && event.GetHealInfo()->GetEffectiveHeal()));
+        Unit* owner = GetTarget();
+        if (!SecondaryChronomancer(owner) || event.GetActor() != owner)
+            return false;
+        if (event.GetDamageInfo() && event.GetDamageInfo()->GetDamage())
+        {
+            Unit* victim = event.GetActionTarget();
+            return victim && victim != owner && !owner->IsFriendlyTo(victim);
+        }
+        return event.GetHealInfo() && event.GetHealInfo()->GetEffectiveHeal();
     }
 
     void Count(AuraEffect const*, ProcEventInfo&)
@@ -437,18 +455,29 @@ class aura_ascension_aeon_rend : public AuraScript
 
     bool Validate(SpellInfo const*) override { return ValidateSpellInfo({SPELL_CHROMATIC_SHARD}); }
 
+    bool CheckProc(ProcEventInfo& event)
+    {
+        SpellInfo const* shard = event.GetSpellInfo();
+        return shard && IsChromaticShardRank(shard->Id);
+    }
+
     void Restrike(AuraEffect const* effect, ProcEventInfo& event)
     {
         PreventDefaultAction();
         Unit* target = event.GetActionTarget();
         SpellInfo const* shard = event.GetSpellInfo();
-        if (target && shard)
-            GetTarget()->CastSpell(target, IsChromaticShardRank(shard->Id) ? shard->Id : uint32(SPELL_CHROMATIC_SHARD),
-                true, nullptr, effect);
+        if (!target || !shard || !IsChromaticShardRank(shard->Id))
+            return;
+        uint32 const shardRank = shard->Id;
+        Unit* owner = GetTarget();
+        owner->CastSpell(target, shardRank, true, nullptr, effect);
+        if (Player* player = owner->ToPlayer(); player && !player->GetSpellCooldownDelay(shardRank))
+            player->SendClearCooldown(shardRank, player);
     }
 
     void Register() override
     {
+        DoCheckProc += AuraCheckProcFn(aura_ascension_aeon_rend::CheckProc);
         OnEffectProc += AuraEffectProcFn(aura_ascension_aeon_rend::Restrike, EFFECT_0, SPELL_AURA_PROC_TRIGGER_SPELL);
     }
 };
@@ -466,8 +495,13 @@ class spell_ascension_time_loop_shard : public SpellScript
             return;
         PreventHitDefaultEffect(effIndex);
         if (Unit* target = GetExplTargetUnit())
-            player->CastSpell(target, OwnedChromaticShardRank(player),
-                TriggerCastFlags(TRIGGERED_FULL_MASK & ~TRIGGERED_NO_PERIODIC_RESET));
+        {
+            uint32 const shardRank = OwnedChromaticShardRank(player);
+            player->CastSpell(target, shardRank,
+                TriggerCastFlags(TRIGGERED_FULL_MASK &
+                    ~(TRIGGERED_NO_PERIODIC_RESET | TRIGGERED_DISALLOW_PROC_EVENTS)));
+            SyncChromaticShardClientCooldown(player, shardRank);
+        }
     }
 
     void Suppress(SpellEffIndex effIndex)
@@ -618,6 +652,8 @@ public:
             info->AttributesCu &= ~SPELL_ATTR0_CU_FORCE_AURA_SAVING;
             info->AttributesCu |= SPELL_ATTR0_CU_AURA_CANNOT_BE_SAVED;
         }
+        if (IsChromaticShardRank(info->Id))
+            info->InterruptFlags |= SPELL_INTERRUPT_FLAG_MOVEMENT;
     }
 };
 }

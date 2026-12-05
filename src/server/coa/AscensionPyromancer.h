@@ -18,13 +18,15 @@ namespace AscensionPyromancer
 constexpr uint32 HeatAura = 807389;
 constexpr uint32 EmberAura = 807533;
 constexpr uint32 FlamecastingAura = 804301;
+constexpr uint32 BlazeRoot = 805500;
+constexpr uint32 BlazeHealingReduction = 806958;
 struct PyromancerState
 {
     EventMap timers;
     TaskScheduler scheduler;
     ObjectGuid phoenix, pyre;
     uint64 sequence = 0;
-    uint32 aspectDamage = 0, earth = 0, ignis = 0;
+    uint32 aspectRemaining = 0, earth = 0, ignis = 0;
     uint32 dashMs = 0;
     uint32 surgeMs = 0;
     float surgeRate = 0.0f;
@@ -55,12 +57,15 @@ uint32 Highest(Player* player, uint32 root);
 void Reduce(Player* player, uint32 root, int32 milliseconds);
 void ReducePercent(Player* player, uint32 root, uint32 percent);
 void ExtendOwned(Player* player, Unit* target, uint32 root, uint32 milliseconds, uint32 cap);
+void SyncBlazeHealingReduction(Player* player, Unit* target, Aura const* blaze);
 uint32 Burning(Player* player, Unit* target);
 void Spread(Player* player, Unit* source, std::initializer_list<uint32> roots, uint32 count, float radius = 10);
 void Accumulate(Player* player, Unit* target, uint32 id, uint32 total);
 uint32 Remaining(Aura const* aura);
+void AspectChain(Player* player, Unit* target, uint32 damage, uint32 remaining);
 void Aspect(Player* player, Unit* target, uint32 damage, bool guaranteed = false);
-void Summon(Player* player, uint32 entry, uint32 propertiesId, Position const& position, uint32 duration);
+void Summon(Player* player, uint32 entry, uint32 propertiesId, Position const& position, uint32 duration,
+            uint32 spellId);
 void PhoenixCommand(Player* player, Unit* target, bool dive);
 bool CanPhoenixCommand(Player* player, Unit* target, bool dive);
 void StartDash(Player* player);

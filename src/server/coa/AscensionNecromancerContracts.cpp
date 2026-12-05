@@ -1,5 +1,6 @@
 /* Copyright (C) 2016+ AzerothCore, GNU AGPL v3. */
 
+#include "AscensionBattlegroundCombat.h"
 #include "AscensionNecromancer.h"
 #include "AscensionNecromancerData.h"
 #include "DBCStores.h"
@@ -18,7 +19,8 @@ namespace
 {
 enum RangeIndex : uint32
 {
-    SPELL_RANGE_THIRTY_YARDS = 4
+    SPELL_RANGE_THIRTY_YARDS = 4,
+    SPELL_RANGE_VISION = 6
 };
 constexpr uint32 STANCE_GLOBAL_COOLDOWN_MS = 1500;
 constexpr std::array<uint32, 8> FLESH_TO_WORMS_RANKS = {500338, 501855, 501856, 501857,
@@ -44,11 +46,6 @@ void ApplyContracts(SpellInfo* info)
 {
     if (!info)
         return;
-    if (info->Id == 552011)
-    {
-        info->Effects[0].ApplyAuraName = info->Effects[1].ApplyAuraName = SPELL_AURA_DUMMY;
-        return;
-    }
     for (auto const& coefficient : NecromancerCoefficients)
         if (coefficient.id == info->Id)
             info->Effects[coefficient.effect].BonusMultiplier = 0.0f;
@@ -59,6 +56,8 @@ void ApplyContracts(SpellInfo* info)
         info->Effects[EFFECT_2].Effect = SPELL_EFFECT_WEAPON_PERCENT_DAMAGE;
         info->Effects[EFFECT_2].BasePoints = 199;
     }
+    if (info->Id == 570216)
+        info->AttributesCu |= SPELL_ATTR0_CU_SINGLE_AURA_STACK;
     if (info->Id == 803767)
     {
         info->Effects[0].Effect = SPELL_EFFECT_DUMMY;
@@ -229,6 +228,8 @@ void ApplyContracts(SpellInfo* info)
     }
     if (id == 500991)
         info->RangeEntry = sSpellRangeStore.LookupEntry(SPELL_RANGE_THIRTY_YARDS);
+    if (id == 803779)
+        info->RangeEntry = sSpellRangeStore.LookupEntry(SPELL_RANGE_VISION);
     if (id == 504868 || id == 504907)
         info->AttributesEx3 |= SPELL_ATTR3_ALWAYS_HIT;
     if (id == 300580)
@@ -260,6 +261,8 @@ void ApplyContracts(SpellInfo* info)
     }
     if (id == 705746)
         info->Effects[0].ApplyAuraName = SPELL_AURA_SCHOOL_HEAL_ABSORB;
+    if (id == 707194)
+        info->AscensionInheritsResolvedAmount = true;
     if (id == 808017)
     {
         info->Effects[2].ApplyAuraName = SPELL_AURA_SPELL_MAGNET;
@@ -518,12 +521,13 @@ class necromancer_scaling : public UnitScript
         for (auto const& row : NecromancerCoefficients)
             if (info->Id == row.id && index == row.effect)
             {
-                float sp = float(row.healing ? player->SpellBaseHealingBonusDone(SpellSchoolMask(row.school))
-                                             : player->SpellBaseDamageBonusDone(SpellSchoolMask(row.school)));
+                AscensionBattlegroundCombat::StatTermReader const terms(player, info, index);
+                float sp = float(row.healing ? terms.HealingPower(SpellSchoolMask(row.school))
+                                             : terms.SpellPower(SpellSchoolMask(row.school)));
                 float coefficient = row.sp * 100.0f;
                 player->ApplySpellMod(info->Id, SPELLMOD_BONUS_MULTIPLIER, coefficient);
-                value += std::max(0.0f, sp) * coefficient / 100.0f + player->GetStat(STAT_INTELLECT) * row.intellect +
-                         player->GetTotalAttackPowerValue(BASE_ATTACK) * row.ap;
+                value += std::max(0.0f, sp) * coefficient / 100.0f + terms.Stat(STAT_INTELLECT) * row.intellect +
+                         terms.AttackPower(BASE_ATTACK) * row.ap;
             }
     }
     void ModifySpellDamageTaken(Unit* target, Unit* attacker, int32& damage, SpellInfo const* info) override

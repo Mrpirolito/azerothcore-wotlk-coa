@@ -291,7 +291,10 @@ without that tooling it cannot run as documented. Run the generated scenarios tw
    [Stated claims](clause-ledger.md#stated-claims)), kept when every label is `ok`, `tolerated` or `closed` in every
    run, each
    with `evidence` (`behaviour` only when [clause coverage](clause-ledger.md#two-proof-statuses) gives it in every
-   run, else `data`) and the server `Spell.dbc` sha256. Without `--clauses` the fragment is empty.
+   run, else `data`) and the server `Spell.dbc` sha256. Without `--clauses` the fragment is empty. A row with
+   `promise_of` is judged with its source clause's words even when the source's own labels do not run here: the
+   source joins the judged list as a `no_claim` entry before the rows, so it gets no row of its own, and the row
+   keeps `promise_of` in the fragment (ADR 1351). The ledger's promise sources are checked when the rows are built.
 5. Writes `DIR/summary.json`: `sizing` (the pilot's trials and per-label records, null without a pilot, see
    below); per run the `coa-verify`
    command, status, stage seconds (`gameplay_seconds`), scenarios with and without a result (`missing_results`
@@ -316,7 +319,22 @@ judged, and the judged runs must be on its build. The command passes `pilot.hit_
 entry is a `hit_ratio`: the pilot generates those entries at 20 trials (`generate(..., trials={label: n})`), each
 verdict's `detail.sized_trials` (the trials whose 99% half-width would be 0.8 of half the owner's band, ADR 0125)
 sizes the judged runs, never below the pilot's 20 and capped at what one scenario holds (`detail.trial_limit`;
-`capped` in the record); a label without a pilot verdict or interval keeps its class-file trials.
+`capped` in the record); an entry's `min_trials` floors the size (ADR 1255, `min_trials` in the record); a label
+without a pilot verdict or interval keeps its class-file trials (60 by default), capped at the `trial_limit` of
+its one-trial scenario when they would not fit one scenario (`conformance.generated_trial_ceilings`, `capped` in the
+record; ADR 1435), so a long `cast_wait_ms` entry no longer stops the sized generation. A label whose 20 trials do
+not fit one scenario (its `trial_limit` below 20) pilots ceil(20 / limit) parts of ceil(20 / parts) trials, pooled
+like the judged parts (ADR 1372, `conformance.pooled_pilot_sizes`); the judged runs keep the entry's own parts.
+
+The pilot sizes `hit_ratio` entries only (`pilot.sizable_labels`), including the `rate` modes; a rate kind that
+needs its 99% interval inside the band (proc `band` entries, `flat_chance_rate`, `stack_chance_rate`,
+`aura_keep_rate`, `cooldown_reset_rate`) is sized when it is generated (`procs.band_trials_needed`,
+`stack_chance_rate.flip_proof_trials`), never by the pilot. The pilot's 0.8 is a share of half the band, so its target
+half-width is 0.4 of the band, tighter than `band_trials_needed`'s half of the band (the bonus band and `rate_band`
+are the same rule: the larger of 5% and 2 points). The `hit_ratio` judge (`bonus.bonus_status`) passes a reading
+inside the band once the half-width is at most half the band, so a server at the exact rate fails it only when the
+sized interval widens past that limit. The often cited 48% belongs to a half-width of 0.8 of the whole band under an
+interval-inside judge, a rule no sizing uses (Reaper mentor check M-r7-8, 2026-11-30).
 
 ### Server mutants and K3 consumption
 
@@ -417,6 +435,14 @@ spell name comes from `Spell.dbc`.
 `aura354` lists the class spells of a class map whose `custom_mechanics` carry aura 354 with their risk, custom
 mechanics and first code hits, and flags a spell of risk `stock` or `data_row` as a candidate defect (guide 9.2).
 
+`audit-extra` (`conformance.py audit-extra --class N [--class-file FILE] [--dbc-dir DIR] [--source-root DIR]
+[--log-events CSV] [--out REPORT.json] [--strict]`) audits server-granted class spells from `ClassSpells`,
+`AscensionLiveBaseline::Spells`, `TaughtAbilities`, `FelswornHordeCapitalRifts` (class 14), and `trainer_spell` SQL
+against `CharacterAdvancement.dbc`, `extra_spells`, `excluded_extra_spells`, covered `@s:<id>:` pull-ins, and
+`STOCK_GENERIC_SPELLS` (excluding `552011`). With `--strict`, it exits `2` when any `unaccounted` spell remains;
+`conformance.py ledger` runs this check automatically and refuses unaccounted spells unless `--allow-unaccounted-extra`
+is passed ([ADR 1327](../../../../docs/adr/1327-conformance-audit-extra-spells-before-ledger.md)).
+
 On the Templar, `buckets` fed the batch-1 audit (`coverage.json`), a manifest regenerated at 6cbd4ed4fe (1233
 scenarios), the class code of that commit, the two settled alerts and the ten standing prototype alerts reproduced
 the batch-1 bucket file on all 433 rows (`bucket`, `evidence`, `script_touch`, `token_kind` and every other row
@@ -504,7 +530,7 @@ out; it is repeatable. Each step writes `OUT/logs/NN-<step>.log` (the commands, 
 | `scenarios_dir`, `manifest` | the generate target (needed by `generate` and `runs`); the manifest, `scenarios_dir/manifest.json` by default |
 | `source_runner`, `gameplay_runner` | command prefixes, `python3 -B tools/verify_all.py` by default; `{worktree}` is replaced, so `["coa-verify", "--worktree", "{worktree}", "--ram"]` names a guide wrapper |
 | `gameplay_db_workers`, `disk_limit_percent`, `disk_checks` | 4, 97 and `[{"name": "/", "command": ["df", "-P", "/"]}]` by default; a check's last output line carries the use percentage, so `["docker", "exec", "coa-test-mysql", "df", "-P", "/var/lib/mysql"]` checks the in-RAM MySQL |
-| `guard_classes`, `gate_archive_paths` | the finished classes the gate regenerates; the paths archived at the base (`apps`, `src`, `data/sql/updates`) |
+| `guard_classes`, `gate_archive_paths` | the finished classes the gate regenerates; the paths archived at the base (default `apps`, `src`, `data/sql/updates`, `data/sql/archive`, `data/sql/base`, `data/sql/custom`, `data/coa-world`, `modules`: every path the generator reads, ADR 1267) |
 | `gate_accepted` | intended changes of a guard class's generated files, `[{"class_id": 19, "added_fields": ["min_level_armor"], "why": "ADR 0658"}]`: a differing scenario file must equal the base file once the named keys are removed from the head file at any depth and differ from it as JSON (an added key, never a changed one; a formatting-only difference stops), the manifest may differ only by those keys and by the sha256 of those files; any other difference, or a declared change that no file shows, stops the gate |
 | `other_verdicts_accepted` | the "other" record verdicts the cycle may pass: `{"keys": [["label", "check", "scenario"]], "why": "..."}`, the exact keys found: a found key not listed and a listed key no longer found (stale) both stop, and both are named; without it the tally and the checkpoint stop |
 | `record` | the count of record: `name`, `status` (its status file), `stamps`, `compare` (exactly its two compare outputs), `manifest` |
@@ -573,7 +599,11 @@ from the expectation. A token's value includes its caster stat terms: Argent Bla
 `SpellEffectInfo::CalcValue` calls.
 
 - Deterministic values (`effect_value`, `aura_amount`, `power_cost`, `spell_duration`):
-  `|measured - expected| <= max(1, 0.5 % of expected)`. A `power_cost` is divided by the display divisor of its
+  `|measured - expected| <= max(1, 0.5 % of expected)`. A `power_cost` (plain `ManaCost` or opt-in
+  `base_mana_power_cost` `ManaCostPercentage` against the class file's server create mana/health for mana spells and
+  `POWER_HEALTH` spells with `base_health`, ADR 1318 — checking that `SpellInfo::CalcPowerCost` applies the
+  tooltip/DBC percentage to the server's `GetCreateMana()`/`GetCreateHealth()`, not that the server base mana/health
+  table value itself is right or that power was actually spent during a cast) is divided by the display divisor of its
   rule. A `$/N;` token expects N times the value it shows, except a `$/1000;sN sec` token of kind `duration_ms`,
   which the reader already gives in ms. A token of another spell reads its points, sign and rolls from that
   spell's effect (`model`).
@@ -583,6 +613,14 @@ from the expectation. A token's value includes its caster stat terms: Argent Bla
   (`SpellAuraEffects.cpp:6566`), whose hit labels carry the power term. The verdict keeps `full_value`,
   `power_term` and `judged_amount` in `detail.trigger_with_value`; a token without a power term at the measured
   stats is judged as before (ADR 1240, mentor D-292).
+- Periodic damage amounts (`aura_amount` of a fixed-roll effect whose `EffectApplyAuraName` is 3
+  PERIODIC_DAMAGE or 53 PERIODIC_LEECH): the expected value is the token times `(100 + percent) / 100` of every
+  `known_modifiers` damage row whose school mask meets the spell's `SchoolMask` and whose `known_aura` read is 1. The
+  server applies `SpellDamageBonusDone` to the amount when the aura is applied (`SpellAuraEffects.cpp:613-616`), and
+  `SpellPctDamageModsDone` brings in the class tuning aura (`Unit.cpp:9385`). This is the same fold a hit mean gets
+  (`hit-scenarios.md`). The verdict keeps `factor` and `modifiers` in `detail.done_damage_fold`, and its uint32
+  truncation (`Unit.cpp:9975`) lies within the deterministic margin. Other auras, absent known auras and other
+  schools are judged on the plain token (ADR 1388).
 - Counts (`max_stacks`): `measured == expected`, no tolerance.
 - Sign: the client shows `$sN`, `$mN` and `$MN` (with or without `$/N;` or a spell id) unsigned, while the
   `Spell.dbc` record is signed. The expected value of such a token takes the sign of the points it shows
@@ -662,12 +700,19 @@ from the expectation. A token's value includes its caster stat terms: Argent Bla
 - Time (`cooldown_ms`, `aura_duration_ms`, ruling R8): `expected - W <= measured <= expected`. W bounds the game
   time elapsed between the cast step and the measuring step: for every step after the cast up to the measurement,
   its `elapsed_ms` plus the run's `max_step_ms`; the `cast time` wait of a cast-time spell counts only its 500 ms
-  margin plus `max_step_ms`, because the cooldown or aura starts when the cast completes. `CoAGameplayTest::Tick`
-  runs one step per world update (`Progress` calls `RunStep` once), a step's `elapsed_ms` is the game time from its
-  start to its completion, and `max_step_ms` is the largest update diff of the run (`docs/coa/verification.md`, fidelity
-  limits: at most 25 ms in a wait, 10 ms while polling). Measured on 2026-11-05 (stamp `20261105-181206`): cooldowns 6,
-  12 and 18 ms below the record two, four and six steps after the cast, durations 12 and 15 ms below; W was 50 to 150
-  ms.
+  margin plus `max_step_ms`, because the cooldown or aura starts when the cast completes. When a class file opts in
+  with `"aura_duration_map_update_carry_in": true` (ADR 1317), `aura_duration_ms` checks (never `cooldown_ms`, which
+  reads `GameTime::GetSystemTime()` rather than `MapMgr::i_timer[3]`) add a `9 ms` (`MAP_UPDATE_INTERVAL_MS - 1`)
+  map-update carry-in when `max_step_ms < 10`, at least one step follows the cast (`position > cast`), and
+  `W_step + 9 < 0.01 * expected` (`MapMgr::i_timer[3]` accumulates world ticks up to `CONFIG_INTERVAL_MAPUPDATE =
+  10 ms` before calling `map->Update`, so a pre-cast carry-in of up to `9 ms` can flush a map update on the first
+  post-cast tick when `max_step_ms < 10`; the `1%` cap ensures carry-in never allows a duration short by `1%` or by
+  one tick period to pass). With the key absent or `false`, judging is unchanged for every check.
+  `CoAGameplayTest::Tick` runs one step per world update (`Progress` calls `RunStep` once), a step's `elapsed_ms` is
+  the game time from its start to its completion, and `max_step_ms` is the largest update diff of the run
+  (`docs/coa/verification.md`, fidelity limits: at most 25 ms in a wait, 10 ms while polling). Measured on
+  2026-11-05 (stamp `20261105-181206`): cooldowns 6, 12 and 18 ms below the record two, four and six steps after the
+  cast, durations 12 and 15 ms below; W was 50 to 150 ms.
 - Hit means (`hit_mean`, `melee_mean`): `measured_hit_model` recomputes the model from the run's stats, known auras
   and target; the measured mean of the non-critical, non-blocked hits must lie in `mean ± 2.576 x sigma / sqrt(n)`,
   n the usable hits. `tooltip_mean` is shown in the explanation only. The parts of a hit (same label) give one

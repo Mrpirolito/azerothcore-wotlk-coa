@@ -576,6 +576,11 @@ void WorldSession::HandleMailTakeItem(WorldPacket& recvData)
     }
 
     Item* it = player->GetMItem(itemLowGuid);
+    if (!sScriptMgr->OnPlayerCanTakeMailItem(player, it))
+    {
+        player->SendMailResult(mailId, MAIL_ITEM_TAKEN, MAIL_ERR_INTERNAL_ERROR);
+        return;
+    }
 
     ItemPosCountVec dest;
     uint8 msg = _player->CanStoreItem(NULL_BAG, NULL_SLOT, dest, it, false);
@@ -638,6 +643,7 @@ void WorldSession::HandleMailTakeItem(WorldPacket& recvData)
                 player->GetName(), GetAccountId(), it->GetTemplate()->Name1, it->GetEntry(), count);
         }
 
+        sScriptMgr->OnPlayerAfterTakeMailItem(player, m, itemEntry, itemLowGuid, count, trans);
         player->SaveInventoryAndGoldToDB(trans);
         player->_SaveMail(trans);
         CharacterDatabase.CommitTransaction(trans);
@@ -668,6 +674,12 @@ void WorldSession::HandleMailTakeMoney(WorldPacket& recvData)
         return;
     }
 
+    if (!sScriptMgr->OnPlayerCanTakeMailMoney(player, m->money))
+    {
+        player->SendMailResult(mailId, MAIL_MONEY_TAKEN, MAIL_ERR_INTERNAL_ERROR);
+        return;
+    }
+
     if (!player->ModifyMoney(m->money, false))
     {
         player->SendMailResult(mailId, MAIL_MONEY_TAKEN, MAIL_ERR_EQUIP_ERROR, EQUIP_ERR_TOO_MUCH_GOLD);
@@ -680,6 +692,7 @@ void WorldSession::HandleMailTakeMoney(WorldPacket& recvData)
             player->GetName(), GetAccountId(), m->money);
     }
 
+    uint32 const takenMoney = m->money;
     m->money = 0;
     m->state = MAIL_STATE_CHANGED;
     player->m_mailsUpdated = true;
@@ -690,6 +703,7 @@ void WorldSession::HandleMailTakeMoney(WorldPacket& recvData)
     CharacterDatabaseTransaction trans = CharacterDatabase.BeginTransaction();
     player->SaveGoldToDB(trans);
     player->_SaveMail(trans);
+    sScriptMgr->OnPlayerAfterTakeMailMoney(player, m, takenMoney, trans);
     CharacterDatabase.CommitTransaction(trans);
 }
 

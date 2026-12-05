@@ -307,6 +307,8 @@ class npc_ascension_witch_doctor : public ScriptedAI
         me->SetHealth(me->GetMaxHealth());
         me->SetReactState(REACT_PASSIVE);
         me->SetCombatMovement(false);
+        if (me->GetEntry() != NpcFool && me->GetEntry() != NpcMarionette && me->GetEntry() != NpcMirage)
+            me->ApplySpellImmune(0, IMMUNITY_STATE, SPELL_AURA_MOD_FEAR, true);
         if (me->GetEntry() == NpcCauldron)
             me->SetVisible(false);
         State(player).summons.push_back(me->GetGUID());
@@ -726,7 +728,7 @@ class witch_doctor_magnet : public UnitScript
 {
   public:
     witch_doctor_magnet() : UnitScript("witch_doctor_magnet", true, {UNITHOOK_SPELL_MAGNET_TARGET}) {}
-    Unit* SpellMagnetTarget(Unit* attacker, Unit* victim, SpellInfo const* info) override
+    Unit* SpellMagnetTarget(Unit* attacker, Unit* victim, SpellInfo const* info, bool&) override
     {
         if (!attacker || !victim || !info || info->IsPositive())
             return nullptr;

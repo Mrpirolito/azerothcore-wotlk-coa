@@ -1497,7 +1497,7 @@ public:
     bool SatisfyQuestBreadcrumb(Quest const* qInfo, bool msg) const;
     bool SatisfyQuestNextChain(Quest const* qInfo, bool msg) const;
     bool SatisfyQuestPrevChain(Quest const* qInfo, bool msg) const;
-    bool SatisfyQuestDay(Quest const* qInfo, bool msg) const;
+    bool SatisfyQuestDay(Quest const* qInfo, bool msg, bool allowRepeat = true) const;
     bool SatisfyQuestWeek(Quest const* qInfo, bool msg) const;
     bool SatisfyQuestMonth(Quest const* qInfo, bool msg) const;
     bool SatisfyQuestSeasonal(Quest const* qInfo, bool msg) const;
@@ -1529,6 +1529,13 @@ public:
     [[nodiscard]] uint16 GetQuestSlotCounter(uint16 slot, uint8 counter) const { return (uint16)(m_questLogSlots[slot].Counters >> (counter * 16)); }
     [[nodiscard]] uint32 GetQuestSlotTime(uint16 slot)    const { return m_questLogSlots[slot].Time; }
     [[nodiscard]] bool HasOverflowQuests() const { return m_questLogSlots.HasOverflow(); }
+    [[nodiscard]] bool IsQuestLogExtended() const { return m_questLogExtended; }
+    [[nodiscard]] uint16 GetClientQuestLogSlots() const;
+    [[nodiscard]] bool CanClientSwapQuestSlots(uint16 slot1, uint16 slot2) const;
+    void SetQuestLogExtended(bool extended, uint8 clientMaxSlots = MAX_QUEST_LOG_SIZE);
+    void MarkQuestSlotExtendedDirty(uint16 slot);
+    void FlushQuestLogExtended();
+    void SendQuestLogExtendedSnapshot();
     void SetQuestSlot(uint16 slot, uint32 quest_id, uint32 timer = 0);
     void SetQuestSlotCounter(uint16 slot, uint8 counter, uint16 count);
     void SetQuestSlotState(uint16 slot, uint32 state);
@@ -2016,6 +2023,8 @@ public:
     {
         return subclass < MAX_ITEM_SUBCLASS_ARMOR ? m_itemArmorBySubclass[subclass] : 0.0f;
     }
+    [[nodiscard]] int32 GetEquippedGearHealth() const { return std::max<int32>(m_ascensionGearHealth, 0); }
+    [[nodiscard]] int32 GetEquippedGearBonusArmor() const { return std::max<int32>(m_ascensionGearBonusArmor, 0); }
     void UpdateMaxHealth() override;
     void UpdateMaxPower(Powers power) override;
     void ApplyFeralAPBonus(int32 amount, bool apply);
@@ -2031,6 +2040,7 @@ public:
     void UpdateAllRatings();
 
     void CalculateMinMaxDamage(WeaponAttackType attType, bool normalized, bool addTotalPct, float& minDamage, float& maxDamage, uint8 damageIndex) override;
+    void CalculateMinMaxDamageWithStatTerms(WeaponAttackType attType, bool normalized, bool addTotalPct, float& minDamage, float& maxDamage, uint8 damageIndex, AscensionBattlegroundBracketsPolicy::StatTermFactors const& statTerms);
 
     void UpdateDefenseBonusesMod();
     inline void RecalculateRating(CombatRating cr) { ApplyRatingMod(cr, 0, true);}
@@ -2276,6 +2286,8 @@ public:
     bool isHonorOrXPTarget(Unit* victim) const;
 
     bool GetsRecruitAFriendBonus(bool forXP);
+    bool GetsRecruitAFriendXPBonus(PlayerXPSource xpSource);
+    [[nodiscard]] static uint32 RecruitAFriendBonusXP(uint32 xp) { return xp / 2; }
     uint8 GetGrantableLevels() const { return m_grantableLevels; }
     void SetGrantableLevels(uint8 val);
 
@@ -2390,6 +2402,8 @@ public:
     bool EnchantmentFitsRequirements(uint32 enchantmentcondition, int8 slot);
     void ToggleMetaGemsActive(uint8 exceptslot, bool apply);
     void CorrectMetaGemEnchants(uint8 slot, bool apply);
+    void ApplyEnchantmentInternal(Item* item, EnchantmentSlot slot, bool apply, bool apply_dur,
+        bool ignore_condition, bool notify);
     void InitDataForForm(bool reapplyMods = false);
 
     void ApplyItemEquipSpell(Item* item, bool apply, bool form_change = false);
@@ -2903,7 +2917,12 @@ protected:
     SeasonalEventQuestMap m_seasonalquests;
     QuestLogSlots m_questLogSlots;
     bool m_questLogPromotionPending = false;
+    bool m_questLogExtended = false;
+    uint8 m_questLogExtendedClientSlots = MAX_QUEST_LOG_SIZE;
+    uint64 m_questLogExtendedDirty = 0;
+    uint16 m_questLogExtendedCapacity = 0;
     void MirrorQuestSlot(uint16 slot);
+    [[nodiscard]] uint8 QuestLogExtendedSize() const;
     uint16 MoveQuestToNativeLog(uint16 slot);
     void PinTimedQuestsToNativeLog();
 
@@ -3051,6 +3070,8 @@ protected:
     float m_auraBasePctMod[BASEMOD_END];
     int32 m_baseRatingValue[MAX_COMBAT_RATING];
     std::array<float, MAX_ITEM_SUBCLASS_ARMOR> m_itemArmorBySubclass{};
+    int32 m_ascensionGearHealth = 0;
+    int32 m_ascensionGearBonusArmor = 0;
     float m_appliedRatingHaste[CR_HASTE_SPELL - CR_HASTE_MELEE + 1] = {};
     uint32 m_baseSpellPower;
     uint32 m_baseSpellDamage;

@@ -53,7 +53,11 @@
  *     of 2026-08-02 and 2026-08-24 it only casts Seeking Shadow Bolts (2118556,
  *     4s, interruptible) over and over, while every 4s each player takes a
  *     Seeking Shadow Bolt (2118551 by difficulty) until the shade dies; an
- *     interrupted cast does not stop them.
+ *     interrupted cast does not stop them. Its cast aims at a cursed player,
+ *     otherwise at a random player, never at a pet or guardian (tester,
+ *     round 13);
+ *   - the vision's damage bonus against undead also raises the damage of the
+ *     cursed player's pets and guardians (tester, round 14).
  */
 
 #include "CreatureScript.h"
@@ -66,6 +70,7 @@
 #include "SpellScript.h"
 #include "SpellScriptLoader.h"
 #include "TemporarySummon.h"
+#include "UnitScript.h"
 #include "../../../src/server/scripts/EasternKingdoms/ZulGurub/zulgurub.h"
 #include "zg_coa_common.h"
 #include "zg_coa_leash.h"
@@ -483,18 +488,22 @@ namespace
 
         void EnterEvadeMode(EvadeReason why) override
         {
-            if (CreatureAI::_EnterEvadeMode(why))
+            bool const reset = ResetEncounter(me, why);
+            if (!CreatureAI::_EnterEvadeMode(why) && !reset)
+                return;
+
+            DespawnShades();
+            Reset();
+            if (reset)
+                return;
+
+            me->SetUInt32Value(UNIT_NPC_EMOTESTATE, EMOTE_STATE_DANCE);
+            Creature* jindo = me;
+            me->m_Events.AddEventAtOffset([jindo]()
             {
-                DespawnShades();
-                Reset();
-                me->SetUInt32Value(UNIT_NPC_EMOTESTATE, EMOTE_STATE_DANCE);
-                Creature* jindo = me;
-                me->m_Events.AddEventAtOffset([jindo]()
-                {
-                    jindo->SetUInt32Value(UNIT_NPC_EMOTESTATE, EMOTE_STATE_NONE);
-                    jindo->GetMotionMaster()->MoveTargetedHome();
-                }, 4s);
-            }
+                jindo->SetUInt32Value(UNIT_NPC_EMOTESTATE, EMOTE_STATE_NONE);
+                jindo->GetMotionMaster()->MoveTargetedHome();
+            }, 4s);
         }
 
         bool RaidStillFights()
@@ -599,8 +608,19 @@ namespace
     {
         npc_shade_of_jindo_coa(Creature* creature) : ScriptedAI(creature) { }
 
+        // The shade stays where it appears: moving would break its Seeking
+        // Shadow Bolts bar (movement is in its interrupt flags), and only a
+        // completed bar plays the bolts' missile (tester, round 12).
+        void AttackStart(Unit* who) override
+        {
+            AttackStartNoMove(who);
+        }
+
         void IsSummonedBy(WorldObject* /*summoner*/) override
         {
+            me->SetControlled(true, UNIT_STATE_ROOT);
+            me->ApplySpellImmune(0, IMMUNITY_EFFECT, SPELL_EFFECT_KNOCK_BACK, true);
+            me->ApplySpellImmune(0, IMMUNITY_EFFECT, SPELL_EFFECT_KNOCK_BACK_DEST, true);
             DoZoneInCombat();
             DoCastSelf(SPELL_SHADE_OF_JINDO_PASSIVE, true);
             DoCastSelf(SPELL_SHADE_OF_JINDO_VISUAL, true);
@@ -613,7 +633,7 @@ namespace
             }).Schedule(0ms, [this](TaskContext bar)
             {
                 if (!me->HasUnitState(UNIT_STATE_CASTING))
-                    if (Unit* target = me->GetVictim() ? me->GetVictim() : SelectTarget(SelectTargetMethod::Random, 0))
+                    if (Unit* target = BarTarget())
                         me->CastSpell(target, SPELL_SEEKING_SHADOW_BOLTS_BAR, TRIGGERED_IGNORE_AURA_INTERRUPT_FLAGS);
                 bar.Repeat(500ms);
             }).Schedule(1s, [this](TaskContext aggro)
@@ -635,6 +655,13 @@ namespace
         }
 
     private:
+        Unit* BarTarget()
+        {
+            if (Unit* cursed = SelectTarget(SelectTargetMethod::Random, 0, 0.0f, true, true, SPELL_DELUSIONS_VISION))
+                return cursed;
+            return SelectTarget(SelectTargetMethod::Random, 0, 0.0f, true);
+        }
+
         TaskScheduler _scheduler;
     };
 
@@ -685,6 +712,47 @@ namespace
                 SPELL_AURA_DUMMY, AURA_EFFECT_HANDLE_REAL);
         }
     };
+
+    class JindoVisionEmpowersCompanions final : public UnitScript
+    {
+    public:
+        JindoVisionEmpowersCompanions()
+            : UnitScript("JindoVisionEmpowersCompanions", true, { UNITHOOK_MODIFY_MELEE_DAMAGE,
+                UNITHOOK_MODIFY_SPELL_DAMAGE_TAKEN, UNITHOOK_MODIFY_PERIODIC_DAMAGE_AURAS_TICK }) { }
+
+        void ModifyMeleeDamage(Unit* target, Unit* attacker, uint32& damage) override
+        {
+            damage = uint32(std::max(0, Empowered(target, attacker, int32(damage))));
+        }
+
+        void ModifySpellDamageTaken(Unit* target, Unit* attacker, int32& damage,
+            SpellInfo const* /*spellInfo*/) override
+        {
+            damage = Empowered(target, attacker, damage);
+        }
+
+        void ModifyPeriodicDamageAurasTick(Unit* target, Unit* attacker, uint32& damage,
+            SpellInfo const* spellInfo) override
+        {
+            if (spellInfo && spellInfo->IsPositive())
+                return;
+            damage = uint32(std::max(0, Empowered(target, attacker, int32(damage))));
+        }
+
+    private:
+        static int32 Empowered(Unit const* target, Unit* attacker, int32 damage)
+        {
+            if (!target || !attacker || damage <= 0)
+                return damage;
+            Player* owner = attacker->GetCharmerOrOwnerPlayerOrPlayerItself();
+            if (!owner || owner == attacker)
+                return damage;
+            AuraEffect const* vision = owner->GetAuraEffect(SPELL_DELUSIONS_VISION, EFFECT_1);
+            if (!vision || !(target->GetCreatureTypeMask() & uint32(vision->GetMiscValue())))
+                return damage;
+            return AddPct(damage, vision->GetAmount());
+        }
+    };
 }
 
 void AddCoaJindoScripts()
@@ -694,4 +762,5 @@ void AddCoaJindoScripts()
     RegisterZulGurubCreatureAI(npc_shade_of_jindo_coa);
     RegisterSpellScript(spell_jindo_coa_healing_stream);
     RegisterSpellScript(spell_jindo_coa_delusions_vision);
+    new JindoVisionEmpowersCompanions();
 }

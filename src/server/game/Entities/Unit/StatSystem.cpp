@@ -15,6 +15,7 @@
  * with this program. If not, see <http://www.gnu.org/licenses/>.
  */
 
+#include "AscensionBattlegroundBracketsPolicy.h"
 #include "AscensionLevelDamageSummons.h"
 #include "ClassicPlusStats.h"
 #include "Config.h"
@@ -327,6 +328,7 @@ bool Player::UpdateAllStats()
     UpdateShieldBlockValue();
     UpdateSpellDamageAndHealingBonus();
     UpdateManaRegen();
+    UpdateEnergyRegen();
     UpdateExpertise(BASE_ATTACK);
     UpdateExpertise(OFF_ATTACK);
     RecalculateRating(CR_ARMOR_PENETRATION);
@@ -660,7 +662,7 @@ void Player::UpdateAttackPowerAndDamage(bool ranged)
         AuraEffectList const& mAPbyArmor = GetAuraEffectsByType(SPELL_AURA_MOD_ATTACK_POWER_OF_ARMOR);
         for (AuraEffectList::const_iterator iter = mAPbyArmor.begin(); iter != mAPbyArmor.end(); ++iter)
             // always: ((*i)->GetModifier()->m_miscvalue == 1 == SPELL_SCHOOL_MASK_NORMAL)
-            attPowerMod += int32(GetArmor() / (*iter)->GetAmount());
+            attPowerMod += int32(GetArmorWithoutBattlegroundLift() / (*iter)->GetAmount());
     }
 
     float attPowerMultiplier = GetPctModifierValue(unitMod, TOTAL_PCT) - 1.0f;
@@ -692,6 +694,12 @@ void Player::UpdateShieldBlockValue()
 
 void Player::CalculateMinMaxDamage(WeaponAttackType attType, bool normalized, bool addTotalPct, float& minDamage, float& maxDamage, uint8 damageIndex)
 {
+    CalculateMinMaxDamageWithStatTerms(attType, normalized, addTotalPct, minDamage, maxDamage, damageIndex,
+        AscensionBattlegroundBracketsPolicy::StatTermFactors{});
+}
+
+void Player::CalculateMinMaxDamageWithStatTerms(WeaponAttackType attType, bool normalized, bool addTotalPct, float& minDamage, float& maxDamage, uint8 damageIndex, AscensionBattlegroundBracketsPolicy::StatTermFactors const& statTerms)
+{
     // Only proto damage, not affected by any mods
     if (damageIndex != 0)
     {
@@ -700,8 +708,8 @@ void Player::CalculateMinMaxDamage(WeaponAttackType attType, bool normalized, bo
 
         if (!IsInFeralForm() && CanUseAttackType(attType))
         {
-            minDamage = GetWeaponDamageRange(attType, MINDAMAGE, damageIndex);
-            maxDamage = GetWeaponDamageRange(attType, MAXDAMAGE, damageIndex);
+            minDamage = GetWeaponDamageRange(attType, MINDAMAGE, damageIndex) * statTerms.weapon;
+            maxDamage = GetWeaponDamageRange(attType, MAXDAMAGE, damageIndex) * statTerms.weapon;
         }
 
         return;
@@ -725,15 +733,16 @@ void Player::CalculateMinMaxDamage(WeaponAttackType attType, bool normalized, bo
 
     float attackSpeedMod = GetAPMultiplier(attType, normalized);
 
-    float baseValue  = GetFlatModifierValue(unitMod, BASE_VALUE) + GetTotalAttackPowerValue(attType) / 14.0f * attackSpeedMod;
+    float const attackPowerTerm = attType == RANGED_ATTACK ? statTerms.rangedAttackPower : statTerms.attackPower;
+    float baseValue  = GetFlatModifierValue(unitMod, BASE_VALUE) + GetTotalAttackPowerValue(attType) * attackPowerTerm / 14.0f * attackSpeedMod;
     if (getClass() == CLASS_STARCALLER && HasAura(805828) && CanUseAttackType(attType))
-        baseValue += std::max(0, SpellBaseDamageBonusDone(SPELL_SCHOOL_MASK_ARCANE)) * .2f;
+        baseValue += std::max(0, SpellBaseDamageBonusDone(SPELL_SCHOOL_MASK_ARCANE)) * statTerms.spellPower;
     float basePct    = GetPctModifierValue(unitMod, BASE_PCT);
     float totalValue = GetFlatModifierValue(unitMod, TOTAL_VALUE);
     float totalPct   = addTotalPct ? GetPctModifierValue(unitMod, TOTAL_PCT) : 1.0f;
 
-    float weaponMinDamage = GetWeaponDamageRange(attType, MINDAMAGE);
-    float weaponMaxDamage = GetWeaponDamageRange(attType, MAXDAMAGE);
+    float weaponMinDamage = GetWeaponDamageRange(attType, MINDAMAGE) * statTerms.weapon;
+    float weaponMaxDamage = GetWeaponDamageRange(attType, MAXDAMAGE) * statTerms.weapon;
 
     // The Mechsuit's attack speed only paces its melee swings; its ranged spells shoot the equipped gun
     bool const mechsuitRanged = attType == RANGED_ATTACK && GetShapeshiftForm() == FORM_TINKER_MECHSUIT;
@@ -1133,7 +1142,8 @@ void Player::UpdateEnergyRegen()
 {
     float regenPerSecond = 10.f;   // +10 energy per second
     regenPerSecond *= GetTotalAuraMultiplierByMiscValue(SPELL_AURA_MOD_POWER_REGEN_PERCENT, POWER_ENERGY);
-    regenPerSecond += static_cast<float>(GetTotalAuraModifierByMiscValue(SPELL_AURA_MOD_POWER_REGEN, POWER_ENERGY)) / static_cast<float>((5 * IN_MILLISECONDS));
+    regenPerSecond +=
+        static_cast<float>(GetTotalAuraModifierByMiscValue(SPELL_AURA_MOD_POWER_REGEN, POWER_ENERGY)) / 5.0f;
 
     SetStatFloatValue(UNIT_FIELD_POWER_REGEN_FLAT_MODIFIER + AsUnderlyingType(POWER_ENERGY), regenPerSecond - 10.f);
     SetStatFloatValue(UNIT_FIELD_POWER_REGEN_INTERRUPTED_FLAT_MODIFIER + AsUnderlyingType(POWER_ENERGY), regenPerSecond - 10.f);

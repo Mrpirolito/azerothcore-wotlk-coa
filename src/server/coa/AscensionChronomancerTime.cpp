@@ -1,4 +1,5 @@
 /* Copyright (C) 2016+ AzerothCore, GNU AGPL v3. */
+#include "AscensionBattlegroundCombat.h"
 #include "CellImpl.h"
 #include "DBCStores.h"
 #include "GridNotifiers.h"
@@ -22,6 +23,7 @@ enum TimeSpells : uint32
     Overcorrection = 707657,
     OvercorrectionHeal = 561231,
     Recovery = 800857,
+    IdealTimeBuff = 807210,
     RenewalAeon = 806290,
     ResilienceAeon = 806291,
     ProtectionAeon = 806292,
@@ -51,6 +53,7 @@ enum TimeSpells : uint32
     TimeOutRankTwo = 803896,
     TimeOutRankThree = 803897,
     TimeOutStasis = 802228,
+    TitansGaze = 804462,
     ExpeditingTime = 706055,
     BorrowedTime = 680373,
     BorrowedTimeHeal = 680374,
@@ -179,9 +182,6 @@ void ApplyEpochAeon(Player* player, Unit* target, uint32 healing, uint32 healing
     else if (player->HasAura(ProtectionAeon))
     {
         uint64 absorb = uint64(healing) * std::max(0, Amount(ProtectionAeon)) / 100;
-        if (Aura* existing = target->GetAura(Protection, player->GetGUID()))
-            if (AuraEffect const* effect = existing->GetEffect(EFFECT_0))
-                absorb += std::max(0, effect->GetAmount());
         player->CastCustomSpell(Protection, SPELLVALUE_BASE_POINT0,
             int32(std::min<uint64>(absorb, INT32_MAX)), target, true);
     }
@@ -289,6 +289,10 @@ public:
             {
                 aura->SetScriptValue(Fortify, 0);
                 ApplyRapidAcceleration(player, target, aura);
+                AuraEffect const* periodic = aura->GetEffect(EFFECT_0);
+                if (!spell->IsTriggered() && periodic && periodic->GetCritChance() >= 100.0f)
+                    if (Aura* ideal = player->GetAura(IdealTimeBuff))
+                        ideal->DropCharge();
             }
             if (!spell->IsTriggered() && player->HasAura(KeepAccelerating))
                 SpreadRecovery(player, target, KeepAcceleratingSpread);
@@ -343,6 +347,30 @@ class aura_ascension_timeline_tether : public AuraScript
     }
 };
 
+class aura_ascension_time_out_break : public AuraScript
+{
+    PrepareAuraScript(aura_ascension_time_out_break);
+
+    bool CheckProc(ProcEventInfo& event)
+    {
+        DamageInfo const* damage = event.GetDamageInfo();
+        return !GetTarget()->HasAura(TitansGaze) && event.GetActor() && event.GetActor() != GetTarget() &&
+            damage && damage->GetDamage() + damage->GetAbsorb() > 0;
+    }
+
+    void Break(ProcEventInfo&)
+    {
+        PreventDefaultAction();
+        Remove();
+    }
+
+    void Register() override
+    {
+        DoCheckProc += AuraCheckProcFn(aura_ascension_time_out_break::CheckProc);
+        OnProc += AuraProcFn(aura_ascension_time_out_break::Break);
+    }
+};
+
 class aura_ascension_borrowed_time : public AuraScript
 {
     PrepareAuraScript(aura_ascension_borrowed_time);
@@ -393,7 +421,10 @@ void ApplyTimeContracts(SpellInfo* info)
     if (info->SpellFamilyName != 28)
         return;
     if (info->Id == SingularityCoreTrigger && info->Effects[EFFECT_0].Effect == SPELL_EFFECT_NORMALIZED_WEAPON_DMG)
+    {
         info->RangeEntry = sSpellRangeStore.LookupEntry(SpellRangeThirtyYards);
+        info->AscensionFlatAfterWeaponPercent = true;
+    }
     if (IsRank(info->Id, Fortify))
         info->Effects[EFFECT_1].Effect = 0;
     if (info->Id == Sands)
@@ -424,6 +455,8 @@ void ApplyTimeContracts(SpellInfo* info)
         info->AttributesCu |= SPELL_ATTR0_CU_AURA_CANNOT_BE_SAVED;
     if (info->Id == OvercorrectionHeal)
         info->AscensionInheritsResolvedAmount = true;
+    if (info->Id == Protection)
+        info->AscensionInheritsPowerScaling = true;
     if (info->Id == Renewal || info->Id == Protection || info->Id == OvercorrectionHeal)
     {
         info->AttributesEx2 |= SPELL_ATTR2_CANT_CRIT;
@@ -464,6 +497,27 @@ class spell_ascension_time_is_a_circle : public SpellScript
     }
 };
 
+class chronomancer_time_scaling : public UnitScript
+{
+public:
+    chronomancer_time_scaling() : UnitScript("chronomancer_time_scaling", true,
+        {UNITHOOK_MODIFY_SPELL_EFFECT_BASE_VALUE}) { }
+
+    void ModifySpellEffectBaseValue(Unit const* caster, SpellInfo const* info, uint8 index, float& value) override
+    {
+        Player* player = caster && caster->IsPlayer() ? caster->GetSpellModOwner() : nullptr;
+        if (!player || player->getClass() != CLASS_CHRONOMANCER || !info ||
+            info->Id != SingularityCoreTrigger || index != EFFECT_0 ||
+            info->Effects[EFFECT_0].Effect != SPELL_EFFECT_NORMALIZED_WEAPON_DMG)
+            return;
+        AscensionBattlegroundCombat::StatTermReader const terms(player, info, index);
+        float const sp = float(std::max(0, terms.SpellPower(info->GetSchoolMask())));
+        float const rap = std::max(0.0f, terms.AttackPower(RANGED_ATTACK));
+        value += sp * 0.25f + rap * 0.12f;
+        value = std::clamp(value, 0.0f, float(std::numeric_limits<int32>::max() / 2));
+    }
+};
+
 class chronomancer_time_contracts : public GlobalScript
 {
 public:
@@ -480,8 +534,10 @@ public:
 void AddSC_AscensionChronomancerTime()
 {
     new chronomancer_time_casts();
+    new chronomancer_time_scaling();
     new chronomancer_time_contracts();
     RegisterSpellScript(aura_ascension_timeline_tether);
+    RegisterSpellScript(aura_ascension_time_out_break);
     RegisterSpellScript(aura_ascension_borrowed_time);
     RegisterSpellScript(spell_ascension_time_is_a_circle);
 }

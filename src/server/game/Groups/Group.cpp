@@ -19,6 +19,7 @@
 #include "AreaDefines.h"
 #include "Battleground.h"
 #include "BattlegroundMgr.h"
+#include "ConditionMgr.h"
 #include "Config.h"
 #include "DatabaseEnv.h"
 #include "GameTime.h"
@@ -65,9 +66,9 @@ Loot* Roll::getLoot()
     return getTarget();
 }
 
-static void SendRollWonItemViaMail(Player* player, LootItem const* lootItem, uint32 itemId)
+static void SendRollWonItemViaMail(Player* player, LootItem const* lootItem, Roll const& roll)
 {
-    Item* mailItem = Item::CreateItem(itemId, lootItem->count, player, false, lootItem->randomPropertyId);
+    Item* mailItem = Item::CreateItem(roll.itemid, lootItem->count, player, false, lootItem->randomPropertyId);
     if (!mailItem)
         return;
 
@@ -95,6 +96,11 @@ static void SendRollWonItemViaMail(Player* player, LootItem const* lootItem, uin
         stmt->SetData(1, lootersStr);
         CharacterDatabase.Execute(stmt);
     }
+
+    uint32 previewBase = 0;
+    if (auto const previewed = roll.previewLevels.find(player->GetGUID()); previewed != roll.previewLevels.end())
+        previewBase = previewed->second;
+    LocalLevelScaling::NotifyMailedRollReward(player, mailItem, previewBase);
 
     player->SendItemRetrievalMail(mailItem);
 }
@@ -1166,6 +1172,9 @@ void Group::GroupLoot(Loot* loot, WorldObject* pLootedObject)
 
                 if (canLoot)
                 {
+                    if (!i->conditions.empty() && !sConditionMgr->IsObjectMeetToConditions(member, i->conditions))
+                        continue;
+
                     r->totalPlayersRolling++;
 
                     RollVote vote = member->GetPassOnGroupLoot() ? PASS : NOT_EMITED_YET;
@@ -1259,6 +1268,9 @@ void Group::GroupLoot(Loot* loot, WorldObject* pLootedObject)
 
             if (canLoot)
             {
+                if (!i->conditions.empty() && !sConditionMgr->IsObjectMeetToConditions(member, i->conditions))
+                    continue;
+
                 r->totalPlayersRolling++;
 
                 RollVote vote = NOT_EMITED_YET;
@@ -1329,6 +1341,9 @@ void Group::NeedBeforeGreed(Loot* loot, WorldObject* lootedObject)
 
                 if (canLoot)
                 {
+                    if (!i->conditions.empty() && !sConditionMgr->IsObjectMeetToConditions(playerToRoll, i->conditions))
+                        continue;
+
                     r->totalPlayersRolling++;
 
                     RollVote vote = playerToRoll->GetPassOnGroupLoot() ? PASS : NOT_EMITED_YET;
@@ -1406,6 +1421,9 @@ void Group::NeedBeforeGreed(Loot* loot, WorldObject* lootedObject)
 
             if (playerToRoll->IsAtGroupRewardDistance(lootedObject))
             {
+                if (!i->conditions.empty() && !sConditionMgr->IsObjectMeetToConditions(playerToRoll, i->conditions))
+                    continue;
+
                 r->totalPlayersRolling++;
 
                 RollVote vote = playerToRoll->GetPassOnGroupLoot() ? PASS : NOT_EMITED_YET;
@@ -1683,7 +1701,7 @@ void Group::CountTheRoll(Rolls::iterator rollI)
                             roll->getLoot()->NotifyItemRemoved(roll->itemSlot);
                             roll->getLoot()->unlootedCount--;
                             player->SendEquipError(msg, nullptr, nullptr, roll->itemid);
-                            SendRollWonItemViaMail(player, item, roll->itemid);
+                            SendRollWonItemViaMail(player, item, *roll);
                         }
                         else
                         {
@@ -1767,7 +1785,7 @@ void Group::CountTheRoll(Rolls::iterator rollI)
                                 roll->getLoot()->NotifyItemRemoved(roll->itemSlot);
                                 roll->getLoot()->unlootedCount--;
                                 player->SendEquipError(msg, nullptr, nullptr, roll->itemid);
-                                SendRollWonItemViaMail(player, item, roll->itemid);
+                                SendRollWonItemViaMail(player, item, *roll);
                             }
                             else
                             {

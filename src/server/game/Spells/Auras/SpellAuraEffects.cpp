@@ -3384,7 +3384,9 @@ void AuraEffect::HandleAuraModPacify(AuraApplication const* aurApp, uint8 mode, 
     else
     {
         // do not remove unit flag if there are more than this auraEffect of that kind on unit on unit
-        if (target->HasPacifyAura() || target->HasPacifySilenceAura())
+        constexpr uint32 Liquify = 806310;
+        if (target->HasPacifyAura() || target->HasPacifySilenceAura() ||
+            (target->IsPlayer() && target->getClass() == CLASS_SON_OF_ARUGAL && target->HasAura(Liquify)))
             return;
         target->RemoveUnitFlag(UNIT_FLAG_PACIFIED);
     }
@@ -6692,7 +6694,7 @@ void AuraEffect::HandlePeriodicDamageAurasTick(Unit* target, Unit* caster) const
 
     int32 dmg = damage;
     int32 mitigatedDamage = cleanDamage.mitigated_damage;
-    if (CanApplyResilience())
+    if (CanApplyResilience() && (target->GetGUID() != GetCasterGUID() || GetBase()->IsReflected()))
     {
         int32 resilienceReduction = dmg;
         Unit::ApplyResilience(target, nullptr, &resilienceReduction, crit, CR_CRIT_TAKEN_SPELL);
@@ -6793,7 +6795,7 @@ void AuraEffect::HandlePeriodicHealthLeechAuraTick(Unit* target, Unit* caster) c
 
     int32 dmg = damage;
     int32 cleanDamageAmount = cleanDamage.mitigated_damage;
-    if (CanApplyResilience())
+    if (CanApplyResilience() && (target->GetGUID() != GetCasterGUID() || GetBase()->IsReflected()))
     {
         int32 resilienceReduction = dmg;
         Unit::ApplyResilience(target, nullptr, &resilienceReduction, crit, CR_CRIT_TAKEN_SPELL);
@@ -6963,7 +6965,8 @@ void AuraEffect::HandlePeriodicHealAurasTick(Unit* target, Unit* caster) const
               ((GetSpellInfo()->SpellFamilyName == 31 && GetSpellInfo()->Id == 520497) ||
                (GetSpellInfo()->SpellFamilyName == 26 && GetSpellInfo()->Id == 680693) ||
                (GetSpellInfo()->SpellFamilyName == 34 && GetSpellInfo()->Id == 706255) ||
-               (GetSpellInfo()->SpellFamilyName == 28 && GetSpellInfo()->Id == 561231))))
+               (GetSpellInfo()->SpellFamilyName == 28 && GetSpellInfo()->Id == 561231) ||
+               (GetSpellInfo()->SpellFamilyName == 33 && GetSpellInfo()->Id == 505370))))
             damage = int32(float(damage) * caster->GetTotalAuraMultiplier(SPELL_AURA_MOD_HEALING_DONE_PERCENT));
 
         damage = target->SpellHealingBonusTaken(caster, GetSpellInfo(), damage, DOT, GetBase()->GetStackAmount());
@@ -7088,7 +7091,8 @@ void AuraEffect::HandlePeriodicManaLeechAuraTick(Unit* target, Unit* caster) con
     }
 
     // remove CC auras
-    target->RemoveAurasWithInterruptFlags(AURA_INTERRUPT_FLAG_TAKE_DAMAGE);
+    if (!GetSpellInfo()->HasAttribute(SPELL_ATTR4_DAMAGE_DOESNT_BREAK_AURAS))
+        target->RemoveAurasWithInterruptFlags(AURA_INTERRUPT_FLAG_TAKE_DAMAGE, GetId());
 
     // Drain Mana
     if (m_spellInfo->SpellFamilyName == SPELLFAMILY_WARLOCK

@@ -16,6 +16,7 @@
  */
 
 #include "SpellInfo.h"
+#include "AscensionBattlegroundCombat.h"
 #include "Chat.h"
 #include "ConditionMgr.h"
 #include "Corpse.h"
@@ -514,6 +515,9 @@ int32 SpellEffectInfo::CalcValue(Unit const* caster, int32 const* bp, Unit const
             basePoints += randvalue;
             break;
     }
+
+    if (caster && (!bp || *bp == BasePoints))
+        basePoints = AscensionBattlegroundCombat::RankCatchUpBasePoints(caster, _spellInfo, EffectIndex, basePoints);
 
     float value = float(basePoints);
 
@@ -1262,10 +1266,15 @@ bool SpellInfo::ComputeIsStackableWithRanks() const
     if (SpellName[0] && std::string_view(SpellName[0]).starts_with(RunicTattoos))
         return false;
 
-    // Pyromancer Ascensions (Executus, Ragnaros) are stance-bar spells whose ranks replace each other.
+    // Pyromancer Descensions/Ascensions (Executus, Ragnaros) are stance-bar spells whose ranks replace each other.
     constexpr std::string_view Ascensions = "Ascension of ";
-    if (SpellName[0] && std::string_view(SpellName[0]).starts_with(Ascensions))
-        return false;
+    constexpr std::string_view Descensions = "Descension of ";
+    if (SpellName[0])
+    {
+        std::string_view const name(SpellName[0]);
+        if (name.starts_with(Ascensions) || name.starts_with(Descensions))
+            return false;
+    }
 
     if (IsPassive())
         return false;
@@ -2771,7 +2780,6 @@ void SpellInfo::_LoadImmunityInfo()
                     case 34471: // The Beast Within
                     case 19574: // Bestial Wrath
                     case 42292: // PvP trinket
-                    case 1142292: // PvP Trinket (Ascension)
                     case 46227: // Medallion of Immunity
                     case 59752: // Every Man for Himself
                     case 53490: // Bullheaded
@@ -2781,6 +2789,10 @@ void SpellInfo::_LoadImmunityInfo()
                     case 195710: // Honorable Medallion
                     case 208683: // Gladiator's Medallion
                         mechanicImmunityMask |= IMMUNE_TO_MOVEMENT_IMPAIRMENT_AND_LOSS_CONTROL_MASK;
+                        break;
+                    case 1142292: // PvP Trinket (Ascension): its tooltip also names disarms and silences
+                        mechanicImmunityMask |= IMMUNE_TO_MOVEMENT_IMPAIRMENT_AND_LOSS_CONTROL_MASK |
+                            (1ULL << MECHANIC_SILENCE) | (1ULL << MECHANIC_DISARM);
                         break;
                     case 54508: // Demonic Empowerment
                         mechanicImmunityMask |= (1ULL << MECHANIC_SNARE) | (1ULL << MECHANIC_ROOT) | (1ULL << MECHANIC_STUN);
@@ -3120,23 +3132,8 @@ uint32 SpellInfo::CalcCastTime(Unit* caster, Spell* spell) const
         return 0;
 
     int32 castTime = serpent ? 1000 : CastTimeEntry->CastTime;
-    // Ascension channels ranged-slot spells without a base cast time, such as Tinker's Gatling Gun, at once.
-    bool const artificersWand = SpellFamilyName == 28 && (Id == 561284 || (Id >= 561354 && Id <= 561357));
-    bool tinkerShot = false;
-    if (SpellFamilyName == 34)
-    {
-        uint32 const firstRank = GetFirstRankSpell()->Id;
-        tinkerShot = firstRank == 500549 || firstRank == 500235;
-    }
-    bool witchHunterShot = false;
-    if (SpellFamilyName == 21)
-    {
-        uint32 const firstRank = GetFirstRankSpell()->Id;
-        witchHunterShot = firstRank == 804179 || firstRank == 805754;
-    }
-    if (HasAttribute(SPELL_ATTR0_USES_RANGED_SLOT) && !artificersWand && !tinkerShot && !witchHunterShot &&
-        (!IsAutoRepeatRangedSpell()) && (castTime || !IsChanneled()))
-        castTime += 500;
+    // Ascension's Extensions.dll NOPs the client's +500 ms ranged preparation at 0x007FF2A5
+    // (SpellRec::GetCastTime), so DBC CastTimeEntry is the exact unhasted baseline for all ranged-slot spells.
 
     if (caster)
         caster->ModSpellCastTime(this, castTime, spell);
@@ -3210,7 +3207,7 @@ int32 SpellInfo::CalcPowerCost(Unit const* caster, SpellSchoolMask schoolMask, S
         {
             // health as power used
             case POWER_HEALTH:
-                powerCost += int32(CalculatePct(caster->GetCreateHealth(), ManaCostPercentage));
+                powerCost += int32(CalculatePct(UsesMaxHealthForCost ? caster->GetMaxHealth() : caster->GetCreateHealth(), ManaCostPercentage));
                 break;
             case POWER_MANA:
                 powerCost += int32(CalculatePct(UsesMaxManaForCost ? caster->GetMaxPower(POWER_MANA) : caster->GetCreateMana(), ManaCostPercentage));
@@ -3279,7 +3276,7 @@ int32 SpellInfo::CalcPowerCost(Unit const* caster, SpellSchoolMask schoolMask, S
     if (PowerType == POWER_MANA && caster->IsPlayer() && caster->getClass() == CLASS_CULTIST && SpellFamilyName == 31)
     {
         uint32 insanity = caster->GetAura(500706) ? caster->GetAura(500706)->GetStackAmount() : 0;
-        if (Id == 801153 && insanity >= 60)
+        if (Id == 801153 && insanity > 60)
             return 0;
         if (!IsChanneled() && (!CastTimeEntry || CastTimeEntry->CastTime == 0))
             if (AuraEffect const* talent = caster->GetAuraEffect(582307, EFFECT_0))

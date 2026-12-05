@@ -1,4 +1,5 @@
 /* Copyright (C) 2016+ AzerothCore, GNU AGPL v3. */
+#include "AscensionBattlegroundCombat.h"
 #include "AscensionSunCleric.h"
 #include "AscensionSunClericData.h"
 #include "ObjectAccessor.h"
@@ -11,7 +12,9 @@
 #include "SpellMgr.h"
 #include "SpellScript.h"
 #include "Unit.h"
+#include "WorldPacket.h"
 #include <algorithm>
+#include <cmath>
 namespace
 {
 using namespace AscensionSunCleric;
@@ -69,7 +72,6 @@ bool Useful(SpellInfo const* info)
 constexpr uint32 ScorchMarks = 807059;
 constexpr uint32 BurnTheHeretics = 560857;
 constexpr uint32 BurnTheHereticsMagicDamage = 560856;
-constexpr uint32 SunStride = 680700;
 constexpr uint32 SunStrideVisual = 681434;
 constexpr uint32 RadiantFlame = 806060;
 constexpr uint32 RadiantFlameTick = 807058;
@@ -239,12 +241,20 @@ public:
             return;
         uint32 id = info->Id;
         if (id == SunStride)
+        {
             if (Aura* stride = player->GetAura(SunStride, player->GetGUID()))
                 if (Aura* visual = player->AddAura(SunStrideVisual, player))
                 {
                     visual->SetMaxDuration(stride->GetMaxDuration());
                     visual->SetDuration(stride->GetDuration());
                 }
+            if (uint32 const remaining = player->GetSpellCooldownDelay(SunStride))
+            {
+                WorldPacket cooldown;
+                player->BuildCooldownPacket(cooldown, SPELL_COOLDOWN_FLAG_NONE, SunStride, remaining);
+                player->SendDirectMessage(&cooldown);
+            }
+        }
         if (id == HammerOfKings && player->HasAura(ChosenKing, player->GetGUID()))
             Cast(player, player, Anointed);
         if (Invocation(info))
@@ -290,7 +300,8 @@ public:
         if (Named(info, 805629) && player->HasAura(300318))
             Reduce(player, 680630, std::abs(Amount(570145, 1)));
         if (Gavel(info) && spell->GetScriptValue(503691))
-            Reduce(player, id, INT32_MAX);
+            for (uint32 root : {800611, 800614, 800617})
+                Reduce(player, root, INT32_MAX);
         if (spell->GetScriptValue(Dawn) && player->HasAura(803719) && player->HasAura(707528))
             ReducePercent(player,id,std::abs(Amount(707528)));
         if (id == 520024)
@@ -313,7 +324,8 @@ public:
             return;
         if (info->Id == 707774 && damage)
             Copy(player,player,707522,damage / 10);
-        if (info->Id == 707522 && spell->GetCaster() == player && target == player && healing &&
+        uint32 const grossHealing = spell->GetScriptHealingIncludingOverheal();
+        if (info->Id == 707522 && spell->GetCaster() == player && target == player && grossHealing &&
             State(player).gavelHealing && player->HasAura(301011))
         {
             auto allies = Allies(player, player, Radius(301012));
@@ -321,7 +333,7 @@ public:
             if (allies.size() > 5)
                 allies.resize(5);
             bool const appraised = player->HasAura(HolyForm) && player->HasAura(300353);
-            uint32 const shared = CalculatePct(healing, Amount(301011));
+            uint32 const shared = CalculatePct(grossHealing, Amount(301011));
             for (Unit* ally : allies)
             {
                 Copy(player, ally, 301012, shared);
@@ -373,8 +385,12 @@ public:
                     for (Unit* enemy : Nearby(target, 8))
                         if (enemy != target && player->IsValidAttackTarget(enemy) && count++ < 5)
                         {
+                            int32 cleaveDamage = damage
+                                ? std::max<int32>(1, int32(std::llround(double(damage) *
+                                    double(AscensionBattlegroundCombat::UnscaledFactor(player, enemy, info, false)))))
+                                : 0;
                             SpellNonMeleeDamage extra(player, enemy, info, info->GetSchoolMask());
-                            player->CalculateSpellDamageTaken(&extra, int32(damage), info);
+                            player->CalculateSpellDamageTaken(&extra, cleaveDamage, info);
                             Unit::DealDamageMods(enemy, extra.damage, &extra.absorb);
                             player->SendSpellNonMeleeDamageLog(&extra);
                             player->DealSpellDamage(&extra, true);

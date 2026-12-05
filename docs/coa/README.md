@@ -12,7 +12,7 @@ configuration templates in `src/server/coa/conf/`. They install to
 `etc/modules/coa.conf` and `etc/modules/coa_bugreport.conf`; runtime configuration is
 supplied there, not by committing live local credentials. CoA logs under `coa`,
 `coa.gameplay_test`, `coa.highrisk` and `coa.hotpatch`. Server-sent interface Lua is described in
-`client-hot-patch.md`.
+`client-hot-patch.md`; streamed client DBC rows in `client-dbc-stream.md`.
 
 This fork, CoA included, is licensed under the root `LICENSE` (GNU GPL v2), like
 AzerothCore. Most CoA source files still carry the short "GNU AGPL v3" notice from
@@ -60,9 +60,7 @@ from `<DataDir>/dbc`: the Docker setup already uses `env/dist/data`, and for a l
 `"."` is the directory the worldserver runs from). Building the server does not need
 them; running it and the CoA tests in `apps/coa-tests/` that read client data do. Set
 `COA_DBC_DIR` when the tests should read another directory.
-[`apps/coa-dbc`](../../apps/coa-dbc/README.md) extracts and checks them. Static client rows ship only in the
-client archives; how to add or change one and how to check that client and server agree is in
-[static client data](client-data.md).
+[`apps/coa-dbc`](../../apps/coa-dbc/README.md) extracts and checks them.
 
 The models of the Venomancer Beetle, Venomwing and Weaver Forms (CreatureModelData 20612
 `custom_nerubianbeetle`, 22063 `custom_flyingnerubian2` and 23813
@@ -367,8 +365,9 @@ ownership, burst consumption, direct-damage copying, SQL and in-memory model
 preparation. `apps/coa-spells/ranger_red_flower.py` supplies captured display/model
 records for later delivery. Appearance and full combat execution remain untested.
 
-Falconstrike's talent now prepares the fifth shot after four completed Quick Shots
-within the native fifteen-second counter window. Horns prepare it immediately for
+Falconstrike's talent now prepares Falconstrike after five completed Quick Shots
+within the native fifteen-second counter window (the fifth is still cast as Quick
+Shot). Horns prepare it immediately for
 the copied ready aura's sixty seconds. The current level selects the temporary
 Falconstrike rank and the native replacement packet updates learned Quick Shot
 buttons. A completed Falconstrike, expiry, death or talent loss restores Quick Shot;

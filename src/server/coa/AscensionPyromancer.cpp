@@ -261,7 +261,10 @@ std::list<Unit*> Allies(Player* player, Unit* center, float range, uint32 count)
     if (center->IsAlive() && std::find(result.begin(), result.end(), center) == result.end())
         result.push_back(center);
     result.remove_if([player](Unit* unit)
-                     { return (unit != player && !player->IsInRaidWith(unit)) || !player->IsFriendlyTo(unit); });
+                     {
+                         return (unit != player && !player->IsInRaidWith(unit)) || !player->IsFriendlyTo(unit) ||
+                                unit->IsTotem() || unit->GetCreatureType() == CREATURE_TYPE_TOTEM;
+                     });
     result.sort(
         [](Unit* a, Unit* b)
         {
@@ -299,7 +302,24 @@ void ExtendOwned(Player* player, Unit* target, uint32 root, uint32 milliseconds,
             aura->GetEffect(EFFECT_1)->SetAmount(used + extra);
         aura->SetMaxDuration(int32(std::min<int64>(INT32_MAX, int64(aura->GetMaxDuration()) + extra)));
         aura->SetDuration(int32(std::min<int64>(INT32_MAX, int64(aura->GetDuration()) + extra)));
+        if (Named(aura->GetSpellInfo(), BlazeRoot))
+            SyncBlazeHealingReduction(player, target, aura);
     }
+}
+void SyncBlazeHealingReduction(Player* player, Unit* target, Aura const* blaze)
+{
+    if (!player || !target || !blaze || target == player)
+        return;
+    Aura* reduction = target->GetAura(BlazeHealingReduction, player->GetGUID());
+    if (!reduction)
+    {
+        Cast(player, target, BlazeHealingReduction);
+        reduction = target->GetAura(BlazeHealingReduction, player->GetGUID());
+    }
+    if (!reduction)
+        return;
+    reduction->SetMaxDuration(blaze->GetMaxDuration());
+    reduction->SetDuration(blaze->GetDuration());
 }
 void Spread(Player* player, Unit* source, std::initializer_list<uint32> roots, uint32 count, float radius)
 {
@@ -321,6 +341,8 @@ void Spread(Player* player, Unit* source, std::initializer_list<uint32> roots, u
                     copy->SetStackAmount(aura->GetStackAmount());
                     copy->SetMaxDuration(aura->GetMaxDuration());
                     copy->SetDuration(aura->GetDuration());
+                    if (Named(copy->GetSpellInfo(), BlazeRoot))
+                        SyncBlazeHealingReduction(player, target, copy);
                     for (uint32 key : {704856u, aura->GetId(), aura->GetId() + 1})
                         copy->SetScriptValue(key, aura->GetScriptValue(key));
                     for (uint8 i = 0; i < MAX_SPELL_EFFECTS; ++i)
@@ -370,24 +392,25 @@ void Accumulate(Player* player, Unit* target, uint32 id, uint32 total)
         aura->SetScriptValue(id + 1, ticks);
     }
 }
+void AspectChain(Player* player, Unit* target, uint32 damage, uint32 remaining)
+{
+    uint32 const next = CalculatePct(damage, Amount(504750));
+    if (!next || !target || !target->IsAlive())
+        return;
+    auto& state = State(player);
+    bool const previousEvent = state.event;
+    uint32 const previousRemaining = state.aspectRemaining;
+    state.event = true;
+    state.aspectRemaining = remaining;
+    Copy(player, target, 503864, next);
+    state.aspectRemaining = previousRemaining;
+    state.event = previousEvent;
+}
 void Aspect(Player* player, Unit* target, uint32 damage, bool guaranteed)
 {
-    if (!damage || (!guaranteed && !Chance(player, 504750)))
+    if (!damage || !target || !target->IsAlive() || (!guaranteed && !Chance(player, 504750)))
         return;
-    bool previous = State(player).event;
-    State(player).event = true;
-    for (uint32 index = 0; index < 4 && target->IsAlive(); ++index)
-    {
-        damage = CalculatePct(damage, Amount(504750));
-        State(player).aspectDamage = 0;
-        Copy(player, target, 503864, damage);
-        damage = State(player).aspectDamage;
-        if (damage && player->HasAura(707479))
-            Copy(player, player, 707595, CalculatePct(damage, Amount(707479)));
-        if (!damage || !Chance(player, 504750))
-            break;
-    }
-    State(player).event = previous;
+    AspectChain(player, target, damage, 3);
 }
 void Refresh(Player* player)
 {
@@ -429,7 +452,19 @@ void Refresh(Player* player)
             Cast(player, player, 900755);
         if (Aura* aura = player->GetAura(900755))
             if (AuraEffect* effect = aura->GetEffect(0))
-                effect->ChangeAmount(player->GetUInt32Value(PLAYER_FIELD_COMBAT_RATING_1 + CR_CRIT_SPELL));
+            {
+                int32 const desired = int32(std::min<uint32>(
+                    player->GetUInt32Value(PLAYER_FIELD_COMBAT_RATING_1 + CR_CRIT_SPELL),
+                    uint32(INT32_MAX)));
+                if (effect->GetAmount() != desired)
+                {
+                    uint32 const manaBefore = player->GetPower(POWER_MANA);
+                    effect->ChangeAmount(desired);
+                    uint32 const restored = std::min(manaBefore, player->GetMaxPower(POWER_MANA));
+                    if (player->GetPower(POWER_MANA) < restored)
+                        player->SetPower(POWER_MANA, restored);
+                }
+            }
     }
     else
         player->RemoveAurasDueToSpell(900755);

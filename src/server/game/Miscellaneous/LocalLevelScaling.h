@@ -37,6 +37,12 @@ inline bool PersonalInstanceScalingFor(Map const* map, Player const* viewer = nu
 
 using CreatureViewDamageResolver = double (*)(Player const*, Creature const*);
 inline std::atomic<CreatureViewDamageResolver> CreatureViewDamageOwner{nullptr};
+
+using PoolConversionObserver = void (*)(Unit const* attacker, Unit const* victim, std::uint32_t shown,
+    std::uint32_t pool);
+AC_GAME_API void SetPoolConversionObserver(PoolConversionObserver observer);
+AC_GAME_API void NotePoolConversion(Unit const* attacker, Unit const* victim, std::uint32_t shown,
+    std::uint32_t pool);
 AC_GAME_API uint32 PersonalDamageHealthFor(Unit const* source, Unit const* target);
 
 inline std::atomic<bool> QuestEnabled{false};
@@ -427,6 +433,19 @@ inline void NotifyMasterLoot(Player* receiver, Item* item)
     MasterLootResolver const owner = MasterLootOwner.load(std::memory_order_relaxed);
     if (owner && receiver && item)
         owner(receiver, item);
+}
+
+/// A roll reward mailed to `winner` because their bags were full. That path never reaches
+/// OnPlayerGroupRollRewardItem (which expects an item already stored in inventory), so the owner of
+/// instance levels is told here with the level `winner`'s roll frame previewed (zero for none).
+using MailedRollRewardResolver = void (*)(Player* winner, Item* item, std::uint32_t previewBase);
+inline std::atomic<MailedRollRewardResolver> MailedRollRewardOwner{nullptr};
+
+inline void NotifyMailedRollReward(Player* winner, Item* item, std::uint32_t previewBase)
+{
+    MailedRollRewardResolver const owner = MailedRollRewardOwner.load(std::memory_order_relaxed);
+    if (owner && winner && item)
+        owner(winner, item, previewBase);
 }
 
 /// A quest reward just stored for `player`, before the reward hooks run, so the owner of instance levels

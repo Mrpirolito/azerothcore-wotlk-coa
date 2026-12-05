@@ -12,6 +12,7 @@ import unittest
 
 from compare import STATUSES, class_entry
 from hits import EXCLUDED_OUTCOME_MARGIN, MAX_SCENARIO_MS, Unmodelled
+from proc_critical import KEY, SUPPRESSOR, control_hits, critical_rating
 from procs import (PART_BUDGET_MS, PER_TRIGGER, PER_TRIGGER_SOURCE, PROC_CHECK, proc_label, proc_plan, proc_scenario,
                    proc_status_expectation, shares_aura, shares_proc_spell, trials_needed, trigger_boundaries,
                    trigger_key, wilson_interval)
@@ -149,6 +150,17 @@ class TrialsTest(unittest.TestCase):
         self.assertLess(high, 0.20)
         self.assertGreater(low, 0.0)
 
+    def test_attempt_trials_count_strikers_of_an_avoided_proc_and_trials_per_attempt_otherwise(self):
+        from proc_avoided import AVOIDED
+        from procs import attempt_trials
+        self.assertEqual(attempt_trials({'aura': 1, 'trigger': {'action': 'cast', 'spell': 2}}), 1)
+        self.assertEqual(
+            attempt_trials({'aura': 1, 'trigger': {'action': 'cast', 'spell': 2}, 'trials_per_attempt': 2}), 2)
+        self.assertEqual(attempt_trials({'aura': 1, 'trigger': {'action': AVOIDED, 'strikers': 3}}), 3)
+        for invalid in (0, True, False, 2.0):
+            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                attempt_trials({'aura': 1, 'trigger': {'action': 'cast', 'spell': 2}, 'trials_per_attempt': invalid})
+
 
 def first_step(steps, action):
     return next(index for index, step in enumerate(steps) if step['action'] == action)
@@ -195,6 +207,21 @@ class ProcCompareTest(unittest.TestCase):
         verdict = self.verdict()
         self.assertEqual(verdict.status, 'insufficient_trials')
         self.assertIn('1 of 2 parts', verdict.explanation)
+
+    def test_a_short_manifest_judges_its_kept_parts_against_the_scaled_minimum(self):
+        from compare import compare
+        from short import SHORT_KEY
+        self.workspace.scenario(PROC_KEY, 'proc', [proc_expectation(parts=2)], steps=proc_steps(850, 170))
+        manifest, results = self.workspace.manifest()
+        document = json.loads(manifest.read_text(encoding='utf-8'))
+        document[SHORT_KEY] = {'budget': 850, 'families': {PROC_LABEL: {'check': PROC_CHECK, 'parts': 2, 'kept': 1,
+                                                                        'part_trials': 850, 'keys': [PROC_KEY]}},
+                               'unchanged': {}}
+        manifest.write_text(json.dumps(document), encoding='utf-8')
+        verdict = next(verdict for verdict in compare(manifest, results, tooltips=chance_reader())
+                       if verdict.check == PROC_CHECK)
+        self.assertEqual(verdict.status, 'ok')
+        self.assertIn('1 of 1 parts', verdict.explanation)
 
     def test_several_events_per_proc_count_one_proc(self):
         self.workspace.scenario(PROC_KEY, 'proc', [proc_expectation(events_per_proc=2)],
@@ -1166,6 +1193,109 @@ class ExcludedTriggerCastBaselineTest(unittest.TestCase):
         self.assertEqual(verdict.status, 'alert')
         self.assertIn('1 events beyond its 19 completed player casts', verdict.explanation)
 
+RELIQUARY_OF_THE_LOST, RELIQUARY_FIRST_BOLT = 500631, 500618
+
+
+class ExcludedTriggerCastOtherEventSpellTest(unittest.TestCase):
+    PROCS = 340
+    TRIALS = 1699
+
+    def setUp(self):
+        self.workspace = Workspace()
+
+    def tearDown(self):
+        self.workspace.close()
+
+    def verdict(self, excluded: bool = True, trigger_failures: int = 0, event_failures: int = 0):
+        self.workspace.close()
+        self.workspace = Workspace()
+        model = proc_model(trigger={'action': 'cast', 'spell': RELIQUARY_OF_THE_LOST})
+        model.update({'proc_spell': RELIQUARY_FIRST_BOLT, 'part_attempts': self.TRIALS,
+                      'exclude_trigger_casts': excluded})
+        expectation = Expectation(PROC_LABEL, PROC_CHECK, SCOURGEBANE, SCOURGEBANE, None, CHANCE_TOKEN, 'rule', model)
+        completed = self.TRIALS - trigger_failures
+        self.workspace.scenario(PROC_KEY, 'proc', [expectation],
+                                steps=proc_steps(self.TRIALS, completed + self.PROCS))
+        self.workspace.cast_failures[PROC_KEY] = (
+            [{'spell': str(RELIQUARY_OF_THE_LOST), 'reason': '22'}] * trigger_failures
+            + [{'spell': str(RELIQUARY_FIRST_BOLT), 'reason': '22'}] * event_failures)
+        manifest, results = self.workspace.manifest()
+        from compare import compare
+        [verdict] = [verdict for verdict in compare(manifest, results, tooltips=chance_reader())
+                     if verdict.check == PROC_CHECK]
+        return verdict
+
+    def test_the_completed_trigger_casts_are_taken_from_the_events_of_another_spell(self):
+        verdict = self.verdict()
+        self.assertEqual(verdict.status, 'ok', verdict.explanation)
+        self.assertAlmostEqual(verdict.measured, self.PROCS / self.TRIALS)
+        self.assertIn(f'minus the completed player casts of {RELIQUARY_OF_THE_LOST}', verdict.explanation)
+
+    def test_only_refused_trigger_casts_lower_the_subtraction(self):
+        for trigger_failures, event_failures in ((7, 0), (0, 5), (7, 5)):
+            with self.subTest(trigger=trigger_failures, event=event_failures):
+                verdict = self.verdict(trigger_failures=trigger_failures, event_failures=event_failures)
+                self.assertEqual(verdict.status, 'ok', verdict.explanation)
+                self.assertAlmostEqual(verdict.measured, self.PROCS / self.TRIALS)
+
+    def test_without_the_exclusion_every_trigger_cast_counts_as_a_proc(self):
+        verdict = self.verdict(excluded=False)
+        self.assertEqual(verdict.status, 'alert', verdict.explanation)
+        self.assertNotIn('minus the completed player casts', verdict.explanation)
+
+
+
+BEYOND_DEATH, REAPED_SOUL = 301193, 500363
+
+
+def self_trigger_entry(**changes) -> dict:
+    entry = {'aura': BEYOND_DEATH, 'name': 'Beyond Death', 'chance_token': '$h', 'band': True, 'baseline': True,
+             'trigger': {'action': 'cast', 'spell': RELIQUARY_OF_THE_LOST, 'target': 'self'},
+             'trigger_text': 'Reliquary of the Lost', 'event_metric': 'spell_cast_count',
+             'proc_spell': RELIQUARY_FIRST_BOLT, 'events_per_proc': 1, 'events_exclude_trigger_casts': True,
+             'trial_casts': True,
+             'attempt_auras': [{'spell': REAPED_SOUL, 'stacks': 1, 'source': 'one bolt per cast'}],
+             'dbc': {str(BEYOND_DEATH): {'ProcChance': 8, 'ProcFlags': 0, 'ProcCharges': 0}},
+             'internal_cooldown_ms': 0}
+    entry.update(changes)
+    return entry
+
+
+@unittest.skipUnless(Path('/srv/coa/server-data/dbc').is_dir(), 'client DBC set not found')
+class SelfCastTriggerTest(unittest.TestCase):
+    def scenario(self, entry: dict) -> tuple[dict, list]:
+        from profile import load_class_file
+        return proc_scenario(load_class_file(30), entry)
+
+    def trigger_casts(self, scenario: dict) -> list[dict]:
+        return [step for step in scenario['steps']
+                if step.get('action') == 'cast' and step.get('spell') == RELIQUARY_OF_THE_LOST]
+
+    def test_without_the_option_a_self_cast_trigger_is_refused(self):
+        entry = self_trigger_entry(trigger={'action': 'cast', 'spell': RELIQUARY_OF_THE_LOST})
+        with self.assertRaisesRegex(Unmodelled, 'is not cast at an enemy'):
+            self.scenario(entry)
+
+    def test_a_self_trigger_is_cast_with_no_explicit_target_and_counts_completed_casts(self):
+        scenario, expectations = self.scenario(self_trigger_entry())
+        casts = self.trigger_casts(scenario)
+        self.assertTrue(casts)
+        self.assertTrue(all('target' not in step for step in casts))
+        trials = next(step for step in scenario['steps'] if step.get('label') == f'{BEYOND_DEATH} proc trials')
+        self.assertEqual(trials['metric'], 'spell_cast_count')
+        self.assertIn('baseline', expectations[0].model)
+        self.assertIn(f'completed casts of {RELIQUARY_OF_THE_LOST} on the caster', expectations[0].rule)
+
+    def test_a_self_trigger_needs_completed_casts_or_added_landed_hits_as_trials(self):
+        with self.assertRaisesRegex(ValueError, 'whose trials are its completed casts'):
+            self.scenario(self_trigger_entry(trial_casts=False))
+
+    def test_a_hostile_spell_is_not_a_self_trigger(self):
+        entry = self_trigger_entry(trigger={'action': 'cast', 'spell': 500627, 'target': 'self'})
+        with self.assertRaisesRegex(Unmodelled, 'is not a self cast'):
+            self.scenario(entry)
+
+
 DUSK_BLADE, DUSK_BLADE_OFF_HAND = 802258, 803502
 OFF_HAND_TRIALS = '92111 proc trials spell_damage_count 803502'
 OFF_HAND_BASELINE = '92111 proc baseline trials 803502'
@@ -1365,8 +1495,10 @@ class SpearsOfGloryScenarioTest(unittest.TestCase):
                          {added: f'{SPEARS_OF_GLORY} proc baseline trials {RADIANT_FLAME_TICK}'})
         self.assertIs(expectation.model['trigger_lands_no_hit'], True)
 
-from test_proc_avoided import (AvoidedProcJudgeTest, AvoidedProcLabelTest, AvoidedProcMissesTest,  # noqa: E402,F401
-                               AvoidedProcScenarioTest)
+from test_proc_avoided import (AvoidedProcBlocksTest, AvoidedProcJudgeTest, AvoidedProcLabelTest,  # noqa: E402,F401
+                               AvoidedProcMissesTest, AvoidedProcPreconditionTest, AvoidedProcScenarioTest,
+                               AvoidedProcStackEventsTest)
+from test_proc_target_state import ProcTargetStateJudgeTests, ProcTargetStateScenarioTests  # noqa: E402,F401
 
 
 @unittest.skipUnless(DBC_DIR.is_dir(), f'server DBC set not found at {DBC_DIR}')
@@ -1927,6 +2059,461 @@ class EffectiveHealCompareTest(unittest.TestCase):
 
     def test_mutant_counting_events_that_never_roll_alerts(self):
         self.assertEqual(self.verdict(events=680).status, 'alert')
+
+
+VINDICATION_OATH = 805332
+CRITICAL = {'rating': 'melee', 'source': 'test: only a critical hit rolls'}
+
+
+def control_reads(moment: str) -> dict:
+    return {'events': [f'92111 proc critical control {moment} events 0'],
+            'crits': [f'92111 proc critical control {moment} crits 801832'],
+            'hits': [f'92111 proc critical control {moment} hits 801832']}
+
+
+CONTROL = {'start': control_reads('start'), 'end': control_reads('end'), 'minimum_hits': 9,
+           'source': CRITICAL['source']}
+
+
+def critical_entry(**changes) -> dict:
+    return {**templar_proc(VINDICATION_OATH), KEY: CRITICAL, **changes}
+
+
+@unittest.skipUnless(DBC_DIR.is_dir(), f'server DBC set not found at {DBC_DIR}')
+class CriticalTrialsScenarioTest(unittest.TestCase):
+    def test_trials_count_critical_hits_and_part_one_holds_the_control_arm(self):
+        scenario, [expectation] = proc_scenario(CLASS_FILE, critical_entry(), 0)
+        reads = {step['label']: step for step in scenario['steps'] if step['action'] == 'assert'}
+        self.assertTrue(reads[f'{VINDICATION_OATH} proc trials']['critical'])
+        self.assertEqual(scenario['players'][0]['melee_crit_rating'], 100000)
+        control = expectation.model[KEY]
+        for moment in ('start', 'end'):
+            self.assertFalse(any(reads[label]['critical'] for label in control[moment]['hits']))
+            self.assertTrue(all(reads[label]['critical'] for label in control[moment]['crits']))
+        suppressed = [step for step in scenario['steps'] if step['action'] == 'set_aura' and step['spell'] == SUPPRESSOR
+                      and step.get('amount') is not None]
+        self.assertEqual(len(suppressed), 2 * control_hits(expectation.model['chance_pct']))
+        labels = [step.get('label') for step in scenario['steps']]
+        first_cast = next(index for index, step in enumerate(scenario['steps']) if step.get('spell') == SUPPRESSOR)
+        self.assertLess(labels.index(control['start']['events'][0]), first_cast)
+        self.assertLess(labels.index(control['end']['events'][0]), labels.index(f'{VINDICATION_OATH} proc trials'))
+        self.assertIn(KEY, expectation.rule)
+
+    def test_later_parts_have_no_control_arm(self):
+        plan_parts = proc_scenario(CLASS_FILE, critical_entry(), 0)[1][0].model['parts']
+        if plan_parts < 2:
+            self.skipTest('a single part')
+        scenario, [expectation] = proc_scenario(CLASS_FILE, critical_entry(), 1)
+        self.assertNotIn(KEY, expectation.model)
+        self.assertFalse(any(step.get('spell') == SUPPRESSOR for step in scenario['steps']))
+
+    def test_an_entry_without_the_key_is_unchanged(self):
+        plain = templar_proc(VINDICATION_OATH)
+        scenario, [expectation] = proc_scenario(CLASS_FILE, plain, 0)
+        self.assertNotIn(KEY, expectation.model)
+        self.assertFalse(any('critical' in step for step in scenario['steps']))
+        self.assertEqual(proc_scenario(CLASS_FILE, {**plain, KEY: None}, 0)[0], scenario)
+
+    def test_refused_inputs(self):
+        for raw in ({'rating': 'ranged', 'source': 'x'}, {'rating': 'spell', 'source': ' '}, {'rating': 'spell'},
+                    'spell'):
+            with self.subTest(raw=raw), self.assertRaisesRegex(ValueError, KEY):
+                critical_rating(critical_entry(**{KEY: raw}))
+        for changes in ({'trigger': {'action': 'attack', 'spell': 0}}, {'trial_casts': True}):
+            with self.subTest(changes=changes), self.assertRaisesRegex(ValueError, KEY):
+                critical_rating(critical_entry(**changes))
+
+
+class CriticalControlVerdictTest(unittest.TestCase):
+    def verdict(self, events=0, crits=0, hits=9, drop=None):
+        expectation = proc_expectation()
+        expectation.model[KEY] = CONTROL
+        start, end = CONTROL['start'], CONTROL['end']
+        reads = {start['events'][0]: 2, start['crits'][0]: 20, start['hits'][0]: 0, end['events'][0]: 2 + events,
+                 end['crits'][0]: 20 + crits, end['hits'][0]: hits}
+        if drop:
+            reads.pop(drop)
+        steps = proc_steps(1699, 340) + [assert_step(label, str(value)) for label, value in reads.items()]
+        workspace = Workspace()
+        self.addCleanup(workspace.close)
+        workspace.scenario(PROC_KEY, 'proc', [expectation], steps=steps)
+        manifest, results = workspace.manifest()
+        from compare import compare
+        [verdict] = [verdict for verdict in compare(manifest, results, tooltips=chance_reader())
+                     if verdict.check == PROC_CHECK]
+        return verdict
+
+    def test_a_met_control_keeps_the_rate_verdict(self):
+        verdict = self.verdict()
+        self.assertEqual(verdict.status, 'ok')
+        self.assertIn('critical control: 9 non-critical hits', verdict.explanation)
+
+    def test_a_non_critical_proc_alerts(self):
+        self.assertEqual(self.verdict(events=1).status, 'alert')
+
+    def test_a_control_that_crits_or_lacks_hits_is_unmeasured(self):
+        for reads in ({'crits': 1}, {'hits': 8}, {'drop': CONTROL['end']['hits'][0]}):
+            with self.subTest(reads=reads):
+                self.assertEqual(self.verdict(**reads).status, 'unmeasured')
+
+
+STACK_READS = [f'92111 proc stacks {attempt}' for attempt in range(1, 2001)] + ['92111 proc stacks after the drain']
+STACK_BASELINE = {**BASELINE_LABELS, 'attempts': 20, 'stack_events': {
+    'aura': 800058, 'set': 2, 'per_cast': -2, 'completed': '92111 proc baseline completed casts',
+    'reads': [f'92111 proc baseline stacks {attempt}' for attempt in range(1, 21)]
+    + ['92111 proc baseline stacks after the drain']}}
+
+
+class SizedAttemptsTest(unittest.TestCase):
+    def entry(self, **changes) -> dict:
+        return {**templar_proc(SCOURGEBANE), 'band': True, 'residual_target': 0.001, 'min_detectable': 4, **changes}
+
+    @unittest.skipUnless(Path(DBC_DIR).is_dir(), 'client DBC set not found')
+    def test_a_residual_beyond_the_band_sizing_is_refused_without_the_written_count(self):
+        with self.assertRaisesRegex(ValueError, 'needs 29079 attempts'):
+            proc_plan(CLASS_FILE, self.entry())
+
+    @unittest.skipUnless(Path(DBC_DIR).is_dir(), 'client DBC set not found')
+    def test_the_written_count_is_scheduled_in_parts_that_fit_the_budget(self):
+        plan = proc_plan(CLASS_FILE, self.entry(sized_attempts=29079))
+        self.assertEqual(plan.scheduled, 29079)
+        self.assertGreaterEqual(plan.parts * plan.per_part, 29079)
+        self.assertLessEqual(plan.per_part * plan.attempt_ms, PART_BUDGET_MS)
+
+    @unittest.skipUnless(Path(DBC_DIR).is_dir(), 'client DBC set not found')
+    def test_a_count_below_the_band_sizing_or_without_a_residual_is_refused(self):
+        with self.assertRaisesRegex(ValueError, 'sized_attempts'):
+            proc_plan(CLASS_FILE, self.entry(min_detectable=6, sized_attempts=100))
+        entry = {key: value for key, value in self.entry(sized_attempts=29079).items()
+                 if key not in ('residual_target', 'min_detectable')}
+        with self.assertRaisesRegex(ValueError, 'without the residual_target'):
+            proc_plan(CLASS_FILE, entry)
+
+    @unittest.skipUnless(Path(DBC_DIR).is_dir(), 'client DBC set not found')
+    def test_without_the_field_the_plan_is_unchanged(self):
+        self.assertEqual(proc_plan(CLASS_FILE, self.entry(min_detectable=6)).scheduled, 15927)
+
+
+class AuraStackEntryTest(unittest.TestCase):
+    def entry(self, **changes) -> dict:
+        entry = {'aura': 705137, 'trigger': {'action': 'cast', 'spell': 801904}, 'baseline': True,
+                 'trial_casts': True, 'event_metric': 'aura_stacks', 'stack_aura': 800058, 'stack_set': 2,
+                 'stack_per_cast': -2, 'events_per_proc': 2, 'proc_spell': 800058,
+                 'attempt_auras': [{'spell': 800058, 'stacks': 2, 'source': 'precondition fixture, not the subject'}]}
+        return {key: value for key, value in {**entry, **changes}.items() if value is not None}
+
+    def test_a_complete_entry_counts_stacks(self):
+        from proc_stacks import counts_stacks
+        self.assertTrue(counts_stacks(self.entry()))
+        self.assertFalse(counts_stacks(self.entry(event_metric='spell_cast_count')))
+
+    def test_an_entry_without_its_baseline_arm_fixture_or_cast_trigger_is_refused(self):
+        from proc_stacks import counts_stacks
+        for changes in ({'baseline': None}, {'attempt_auras': None}, {'stack_set': 1},
+                        {'trigger': {'action': 'attack', 'spell': 0}}, {'stack_per_cast': -3}, {'streams': 2},
+                        {'events_per_proc': 0}):
+            with self.subTest(changes=changes), self.assertRaises(ValueError):
+                counts_stacks(self.entry(**changes))
+
+
+class AuraStackCompareTest(unittest.TestCase):
+    def setUp(self):
+        self.workspace = Workspace()
+
+    def tearDown(self):
+        self.workspace.close()
+
+    def verdict(self, preserved: int, baseline_preserved: int = 0, baseline: bool = True):
+        expectation = proc_expectation(events_per_proc=2)
+        model = {**expectation.model, 'part_attempts': 2000, 'event_labels': STACK_READS,
+                 'stack_events': {'aura': 800058, 'set': 2, 'per_cast': -2, 'completed': LABELS['attempts']}}
+        if baseline:
+            model['baseline'] = STACK_BASELINE
+        expectation = replace(expectation, model=model)
+        casts = 2020 if baseline else 2000
+        steps = [assert_step(LABELS['aura'], '1'), assert_step(LABELS['trials'], str(casts)),
+                 assert_step(LABELS['attempts'], str(casts))]
+        steps += [assert_step(label, '2' if index < preserved else '0') for index, label in enumerate(STACK_READS[:-1])]
+        steps.append(assert_step(STACK_READS[-1], '2'))
+        if baseline:
+            stack = STACK_BASELINE['stack_events']
+            steps += [assert_step(STACK_BASELINE['trials'], '20'), assert_step(stack['completed'], '20')]
+            steps += [assert_step(label, '2' if index < baseline_preserved else '0')
+                      for index, label in enumerate(stack['reads'][:-1])]
+            steps.append(assert_step(stack['reads'][-1], '2'))
+        self.workspace.scenario(PROC_KEY, 'proc', [expectation], steps=steps)
+        manifest, results = self.workspace.manifest()
+        from compare import compare
+        [verdict] = [verdict for verdict in compare(manifest, results, tooltips=chance_reader())
+                     if verdict.check == PROC_CHECK]
+        return verdict
+
+    def test_kept_stacks_after_a_completed_cast_are_the_events(self):
+        verdict = self.verdict(400)
+        self.assertEqual(verdict.status, 'ok')
+        self.assertAlmostEqual(verdict.measured, 400 / 2000)
+
+    def test_a_kept_stack_in_the_baseline_arm_is_an_alert(self):
+        verdict = self.verdict(400, baseline_preserved=1)
+        self.assertEqual(verdict.status, 'alert')
+        self.assertIn('2 events in 20 baseline trials without the passive', verdict.explanation)
+
+    def test_without_the_baseline_arm_the_rate_is_not_judged(self):
+        verdict = self.verdict(400, baseline=False)
+        self.assertEqual(verdict.status, 'insufficient_trials')
+        self.assertIn('baseline arm of the aura stack events', verdict.explanation)
+
+
+
+TAKEN_STACK_BASELINE = {**BASELINE_LABELS, 'attempts': 20, 'stack_events': {
+    'aura': 800058, 'set': 0, 'per_cast': 0, 'cap': 6, 'completed': BASELINE_LABELS['trials'],
+    'reads': [f'92111 proc baseline stacks {attempt}' for attempt in range(1, 21)]
+    + ['92111 proc baseline stacks after the drain']}}
+
+
+class TakenHitStackEventsTest(unittest.TestCase):
+    TUNDRA_WARRIORS = 92122
+    STRIKER_SPELL = 41394
+    STACK = 800058
+    CONDITION = 800209
+
+    def entry(self, **changes) -> dict:
+        from profile import load_fixture_class_file
+        entry = next(entry for entry in load_fixture_class_file(23)['procs'] if entry['aura'] == self.TUNDRA_WARRIORS)
+        entry = {**entry, 'trigger': {'action': 'taken_hit', 'spell': self.STRIKER_SPELL, 'striker_entry': 36},
+                 'baseline': True, 'event_metric': 'aura_stacks', 'stack_aura': self.STACK, 'stack_set': 0,
+                 'stack_per_cast': 0, 'stack_cap': 6, 'events_per_proc': 1, 'proc_spell': self.STACK,
+                 'attempt_auras': [{'spell': self.STACK, 'stacks': 0, 'source': 'seeded'},
+                                   {'spell': self.CONDITION, 'stacks': 1, 'source': 'seeded'}], **changes}
+        return {key: value for key, value in entry.items() if value is not None}
+
+    @unittest.skipUnless(DBC_DIR.is_dir(), f'server DBC set not found at {DBC_DIR}')
+    def test_the_stacks_are_reset_before_and_read_after_every_strike_in_both_arms(self):
+        from profile import load_fixture_class_file
+        scenario, [expectation] = proc_scenario(load_fixture_class_file(23), self.entry())
+        steps = run.validate(scenario)['steps']
+        strikes = [index for index, step in enumerate(steps)
+                   if step['action'] == 'cast' and step['actor'] == 'striker']
+        reads = {index for index, step in enumerate(steps)
+                 if step.get('metric') == 'aura_stacks' and step.get('spell') == self.STACK}
+        self.assertTrue(strikes)
+        for strike in strikes:
+            self.assertEqual([(steps[strike - offset]['spell'], steps[strike - offset]['stacks'])
+                              for offset in (2, 1)], [(self.STACK, 0), (self.CONDITION, 1)])
+            self.assertEqual(steps[strike + 1]['action'], 'wait')
+            self.assertIn(strike + 2, reads)
+        learn = next(index for index, step in enumerate(steps)
+                     if step['action'] == 'learn' and step.get('spell') == self.TUNDRA_WARRIORS)
+        self.assertEqual(len([strike for strike in strikes if strike < learn]), expectation.model['baseline']['attempts'])
+        model = expectation.model
+        self.assertEqual((model['stack_events']['cap'], model['stack_events']['per_cast']), (6, 0))
+        self.assertEqual(len(model['event_labels']), model['part_attempts'] + 1)
+        self.assertEqual(model['baseline']['stack_events']['completed'], model['baseline']['trials'])
+        self.assertIn('after each strike interval', expectation.rule)
+
+    @unittest.skipUnless(DBC_DIR.is_dir(), f'server DBC set not found at {DBC_DIR}')
+    def test_a_taken_hit_stack_entry_needs_no_per_strike_change_and_a_cap(self):
+        from profile import load_fixture_class_file
+        for change in ({'stack_per_cast': 1}, {'stack_cap': None}, {'stack_cap': 0}):
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                proc_plan(load_fixture_class_file(23), self.entry(**change))
+
+    def test_attempt_auras_on_a_taken_hit_trigger_take_any_event_metric(self):
+        from procs import attempt_auras
+        self.assertEqual([step['spell'] for step in attempt_auras(self.entry())], [self.STACK, self.CONDITION])
+        self.assertEqual([step['spell'] for step in attempt_auras(self.entry(event_metric='spell_cast_count'))],
+                         [self.STACK, self.CONDITION])
+        with self.assertRaises(ValueError):
+            attempt_auras({**self.entry(), 'trigger': {'action': 'attack', 'spell': 0}})
+
+    @unittest.skipUnless(DBC_DIR.is_dir(), f'server DBC set not found at {DBC_DIR}')
+    def test_an_attack_trigger_can_count_summon_events(self):
+        entry = {**templar_proc(WARRIOR_OF_DAWN), 'event_metric': 'owned_creature_summon_count', 'event_entry': 999299}
+        scenario, [expectation] = proc_scenario(CLASS_FILE, entry)
+        run.validate(scenario, run.SIMULATED_CLOCK)
+        reads = [step for step in scenario['steps'] if step.get('metric') == 'owned_creature_summon_count']
+        self.assertEqual(len(reads), 1)
+        self.assertEqual(reads[0]['entry'], 999299)
+        self.assertEqual(expectation.model['event_metric'], 'owned_creature_summon_count')
+
+
+class TakenHitCastEventsTest(unittest.TestCase):
+    BLOODRIDER = 92122
+    STRIKER_SPELL = 41394
+    PATH = 804787
+    LOSS = 805746
+    FIXTURES = [{'spell': PATH, 'stacks': 1, 'source': 'one stack to lose'},
+                {'spell': LOSS, 'stacks': 0, 'source': 'no loss carried from the previous strike'}]
+
+    def entry(self, **changes) -> dict:
+        from profile import load_fixture_class_file
+        entry = next(entry for entry in load_fixture_class_file(23)['procs'] if entry['aura'] == self.BLOODRIDER)
+        entry = {**entry, 'trigger': {'action': 'taken_hit', 'spell': self.STRIKER_SPELL, 'striker_entry': 36},
+                 'baseline': True, 'event_metric': 'spell_cast_count', 'proc_spell': self.LOSS,
+                 'attempt_auras': self.FIXTURES, **changes}
+        return {key: value for key, value in entry.items() if value is not None}
+
+    @unittest.skipUnless(DBC_DIR.is_dir(), f'server DBC set not found at {DBC_DIR}')
+    def test_the_fixtures_precede_every_strike_in_both_arms_and_the_cast_count_is_the_event(self):
+        from profile import load_fixture_class_file
+        scenario, [expectation] = proc_scenario(load_fixture_class_file(23), self.entry())
+        steps = run.validate(scenario)['steps']
+        strikes = [index for index, step in enumerate(steps)
+                   if step['action'] == 'cast' and step['actor'] == 'striker']
+        learn = next(index for index, step in enumerate(steps)
+                     if step['action'] == 'learn' and step.get('spell') == self.BLOODRIDER)
+        self.assertTrue([strike for strike in strikes if strike < learn])
+        self.assertTrue([strike for strike in strikes if strike > learn])
+        for strike in strikes:
+            self.assertEqual([(steps[strike - offset]['spell'], steps[strike - offset]['stacks'])
+                              for offset in (2, 1)], [(self.PATH, 1), (self.LOSS, 0)])
+        events = [step for step in steps if step.get('metric') == 'spell_cast_count' and step.get('spell') == self.LOSS]
+        self.assertEqual(len(events), 2)
+        self.assertFalse([step for step in steps if step.get('metric') == 'aura_stacks'])
+        self.assertEqual(expectation.model['event_metric'], 'spell_cast_count')
+
+    @unittest.skipUnless(DBC_DIR.is_dir(), f'server DBC set not found at {DBC_DIR}')
+    def test_without_attempt_auras_the_taken_hit_scenario_sets_no_aura_before_a_strike(self):
+        from profile import load_fixture_class_file
+        scenario, _ = proc_scenario(load_fixture_class_file(23), self.entry(attempt_auras=None))
+        steps = scenario['steps']
+        strikes = [index for index, step in enumerate(steps)
+                   if step['action'] == 'cast' and step['actor'] == 'striker']
+        self.assertTrue(strikes)
+        self.assertFalse([strike for strike in strikes if steps[strike - 1]['action'] == 'set_aura'])
+
+
+class TakenHitStackCompareTest(unittest.TestCase):
+    def setUp(self):
+        self.workspace = Workspace()
+
+    def tearDown(self):
+        self.workspace.close()
+
+    def verdict(self, gained: int, baseline_gained: int = 0, peak: str = '1'):
+        expectation = proc_expectation()
+        model = {**expectation.model, 'trigger': {'action': 'taken_hit', 'spell': 41394, 'striker_entry': 36},
+                 'part_attempts': 2000, 'event_labels': STACK_READS, 'baseline': TAKEN_STACK_BASELINE,
+                 'stack_events': {'aura': 800058, 'set': 0, 'per_cast': 0, 'cap': 6,
+                                  'completed': LABELS['attempts']}}
+        expectation = replace(expectation, model=model)
+        steps = [assert_step(LABELS['aura'], '1'), assert_step(LABELS['trials'], '2020'),
+                 assert_step(LABELS['attempts'], '2020')]
+        steps += [assert_step(label, peak if index == 0 else '1' if index < gained else '0')
+                  for index, label in enumerate(STACK_READS[:-1])]
+        steps.append(assert_step(STACK_READS[-1], '0'))
+        stack = TAKEN_STACK_BASELINE['stack_events']
+        steps.append(assert_step(TAKEN_STACK_BASELINE['trials'], '20'))
+        steps += [assert_step(label, '1' if index < baseline_gained else '0')
+                  for index, label in enumerate(stack['reads'])]
+        self.workspace.scenario(PROC_KEY, 'proc', [expectation], steps=steps)
+        manifest, results = self.workspace.manifest()
+        from compare import compare
+        [verdict] = [verdict for verdict in compare(manifest, results, tooltips=chance_reader())
+                     if verdict.check == PROC_CHECK]
+        return verdict
+
+    def test_stacks_gained_after_the_strikes_are_the_events(self):
+        verdict = self.verdict(400)
+        self.assertEqual(verdict.status, 'ok')
+        self.assertAlmostEqual(verdict.measured, 400 / 2000)
+
+    def test_a_seeded_server_that_procs_more_often_alerts(self):
+        self.assertEqual(self.verdict(600).status, 'alert')
+
+    def test_a_seeded_server_that_procs_less_often_alerts(self):
+        self.assertEqual(self.verdict(200).status, 'alert')
+
+    def test_a_stack_gained_in_the_baseline_arm_alerts(self):
+        verdict = self.verdict(400, baseline_gained=1)
+        self.assertEqual(verdict.status, 'alert')
+        self.assertIn('baseline trials without the passive', verdict.explanation)
+
+    def test_a_read_at_the_cap_leaves_the_part_uncounted(self):
+        from proc_stacks import capped
+        model = {'event_labels': STACK_READS, 'baseline': TAKEN_STACK_BASELINE,
+                 'stack_events': {'aura': 800058, 'set': 0, 'per_cast': 0, 'cap': 6, 'completed': LABELS['attempts']}}
+        self.assertEqual(capped(model, {STACK_READS[0]: 6.0}), [STACK_READS[0]])
+        self.assertEqual(capped(model, {STACK_READS[0]: 5.0}), [])
+        self.assertNotIn(self.verdict(400, peak='6').status, ('ok', 'alert'))
+
+
+PRIMALIST_FIXTURE = {
+    'class_id': 31, 'name': 'Primalist', 'race': 1, 'level': 60,
+    'weapon': {'item': 2533, 'slot': 15, 'subclass': 5, 'min_damage': 84.53, 'max_damage': 119.41,
+               'speed_ms': 3300, 'inventory_type': 17, 'normalized_speed': 3.3, 'skill_line': 160},
+    'skill_lines': [110, 112, 114, 160, 496],
+    'ratings': {'spell_hit_rating': 10000, 'melee_hit_rating': 10000, 'expertise_rating': 10000},
+    'reference_stats': {'attack_power': 126.0, 'ranged_attack_power': 47.0,
+                        'spell_power 1': 0.0, 'spell_power 2': 0.0, 'spell_power 3': 0.0,
+                        'spell_power 4': 0.0, 'spell_power 5': 0.0, 'spell_power 6': 0.0,
+                        'stat 0': 73.0, 'stat 1': 57.0, 'stat 2': 75.0, 'stat 3': 100.0, 'stat 4': 108.0,
+                        'skill 110': 300.0, 'skill 112': 300.0, 'skill 114': 300.0, 'skill 160': 300.0,
+                        'skill 496': 300.0},
+}
+BASH = 680964
+BASH_PROC = 680949
+TILLING_R1 = 680409
+
+
+@unittest.skipUnless(DBC_DIR.is_dir(), f'client DBC set not found at {DBC_DIR}')
+class ActiveSelfBuffAttackProcTests(unittest.TestCase):
+    def entry(self, **extra) -> dict:
+        return {'aura': BASH, 'name': 'Bash', 'proc_spell': BASH_PROC, 'chance_token': '$h',
+                'trigger': {'action': 'attack'}, 'cast_self_buff': True, 'cast_self_buff_power': 1000,
+                'event_metric': 'spell_cast_count', 'event_actor': 'caster', **extra}
+
+    def test_cast_self_buff_casts_active_aura_before_attack_trials_and_supports_chance_modifiers(self):
+        entry = self.entry(chance_modifiers=[[TILLING_R1, '$s1']])
+        plan = proc_plan(PRIMALIST_FIXTURE, entry)
+        self.assertAlmostEqual(plan.chance_pct, 33.0, places=4)
+        scenario, [expectation] = proc_scenario(PRIMALIST_FIXTURE, entry)
+        run.validate(scenario, run.SIMULATED_CLOCK)
+        steps = scenario['steps']
+        learns = [step['spell'] for step in steps if step['action'] == 'learn']
+        self.assertIn(BASH, learns)
+        self.assertIn(TILLING_R1, learns)
+        buff_cast = next(i for i, step in enumerate(steps) if step['action'] == 'cast' and step['spell'] == BASH)
+        aura_check = next(i for i, step in enumerate(steps)
+                          if step.get('metric') == 'aura' and step.get('spell') == BASH)
+        attack = next(i for i, step in enumerate(steps) if step['action'] == 'attack')
+        self.assertTrue(buff_cast < attack < aura_check)
+        self.assertEqual(expectation.model['chance_modifiers'], [[TILLING_R1, '$s1']])
+
+    def test_cast_self_buff_supports_baseline_and_attempt_auras_on_attack(self):
+        entry = self.entry(baseline=20, attempt_auras=[{'spell': 800180, 'stacks': 1,
+                                                        'source': 'precondition stance'}])
+        scenario, [expectation] = proc_scenario(PRIMALIST_FIXTURE, entry)
+        run.validate(scenario, run.SIMULATED_CLOCK)
+        steps = scenario['steps']
+        attacks = [i for i, step in enumerate(steps) if step['action'] == 'attack']
+        buff_cast = next(i for i, step in enumerate(steps) if step['action'] == 'cast' and step['spell'] == BASH)
+        self.assertEqual(len(attacks), 2)
+        self.assertTrue(attacks[0] < buff_cast < attacks[1])
+        self.assertEqual(steps[attacks[1] - 1], {'action': 'set_aura', 'actor': 'caster', 'spell': 800180, 'stacks': 1})
+        self.assertIn('baseline', expectation.model)
+
+    def test_cast_self_buff_refusals(self):
+        for bad in (
+            {'cast_self_buff': 'yes'},
+            {'cast_self_buff_power': -1},
+            {'cast_self_buff': False, 'cast_self_buff_power': 100},
+            {'aura': 680395, 'proc_spell': 301086, 'cast_self_buff': True},
+            {'cast_self_buff': False, 'attempt_auras': [{'spell': 800180, 'stacks': 1,
+                                                         'source': 'precondition stance'}]},
+            {'baseline': 20, 'extra_event_terms': [{'metric': 'spell_cast_count', 'actor': 'caster',
+                                                    'spell': BASH_PROC}]},
+        ):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                proc_scenario(PRIMALIST_FIXTURE, {**self.entry(), **bad})
+
+
+def load_tests(loader, tests, pattern):
+    from importlib import import_module
+    for name in ('test_striker_spell_trials', 'test_taken_hit_block', 'test_per_stack_chance',
+                 'test_taken_hit_volley'):
+        tests.addTests(loader.loadTestsFromModule(import_module(name)))
+    return tests
 
 
 if __name__ == '__main__':

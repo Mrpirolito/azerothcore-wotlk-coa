@@ -2,6 +2,7 @@
 #include "AscensionCallboardContractsPolicy.h"
 #include "AscensionCompatOpcodes.h"
 #include "Chat.h"
+#include "CoAEconomyLog.h"
 #include "Config.h"
 #include "DatabaseEnv.h"
 #include "Item.h"
@@ -536,6 +537,14 @@ uint32 Activate(Player* player, Catalogue const& contracts, Settings const& curr
                 : "You do not have enough Bazaar Tokens to complete {}.", name);
             break;
         }
+        if (!request.payWithGold)
+        {
+            CoAEconomyRow row;
+            row.event = CoAEconomyEvent::TokensSpent;
+            row.tokens = -int32(price);
+            row.source = quest->GetQuestId();
+            CoAEconomyLog::Queue(player, row);
+        }
         GrantRewards(player, quest);
     }
     activating = false;
@@ -661,7 +670,8 @@ public:
 
         std::shared_ptr<Catalogue const> const contracts = CurrentCatalogue();
         ContractType const* contract = contracts->ForQuest(quest->GetQuestId());
-        return contract && SpareFor(player, *contracts, *contract, CurrentSettings()) > 0;
+        return contract && CanRepeatDaily(RemainingFor(player, *contract, CurrentSettings()),
+            InLog(player, *contracts, *contract), player->FindQuestSlot(quest->GetQuestId()) < MAX_QUEST_LOG_SIZE);
     }
 
     [[nodiscard]] bool OnPlayerQuestGiverChooseReward(Player* player, Object*, Quest const* quest, uint32) override

@@ -37,6 +37,7 @@ enum ChronomancerTalentSpells : uint32
     SPELL_TIMEGUARD = 804441,
     SPELL_MARK_OF_ORDER_ADD_STACK = 806270,
     SPELL_IDEAL_TIME_BUFF = 807210,
+    SPELL_CONVERGE_THE_INFINITE_BUFF = 520840,
     SPELL_NOZDORMUS_GAZE = 807691,
     SPELL_DESTABILIZE_TIME_SLOW = 570761,
     SPELL_THE_VAST_INFINITE = 706083,
@@ -297,9 +298,12 @@ class spell_ascension_the_bieko_effect : public SpellScript
         int32 const spellId = GetSpellInfo()->Effects[effIndex].MiscValue;
         if (!player || spellId <= 0)
             return;
-        if (uint32 const remaining = player->GetSpellCooldownDelay(uint32(spellId)))
-            if (int32 const reduction = int32(CalculatePct(remaining, std::clamp(GetEffectValue(), 0, 100))))
-                ModifyAscensionCooldown(player, uint32(spellId), -reduction, false);
+        uint32 remaining = player->GetSpellCooldownDelay(uint32(spellId));
+        for (uint32 rankId = sSpellMgr->GetFirstSpellInChain(uint32(spellId)); rankId;
+            rankId = sSpellMgr->GetNextSpellInChain(rankId))
+            remaining = std::max(remaining, player->GetSpellCooldownDelay(rankId));
+        if (int32 const reduction = int32(CalculatePct(remaining, std::clamp(GetEffectValue(), 0, 100))))
+            ModifyAscensionCooldown(player, uint32(spellId), -reduction, false);
     }
 
     void Register() override
@@ -519,7 +523,7 @@ void ApplyAscensionChronomancerTalentContracts(SpellInfo* info)
     {
         info->Effects[EFFECT_0].MiscValue = SPELLMOD_EFFECT2;
     }
-    if (info->Id == SPELL_IDEAL_TIME_BUFF)
+    if (info->Id == SPELL_IDEAL_TIME_BUFF || info->Id == SPELL_CONVERGE_THE_INFINITE_BUFF)
     {
         info->ProcCharges = 1;
     }

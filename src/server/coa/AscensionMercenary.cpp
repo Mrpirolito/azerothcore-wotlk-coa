@@ -22,14 +22,12 @@ enum MercenarySpells : uint32
     SPELL_WAR_MODE = 1004119,
     SPELL_PVE = 9931032,
     SPELL_MERCENARY = 9930874,
-    SPELL_MERCENARY_CRIMINAL = 9930862,
     SPELL_FOR_THE_HORDE = 101100,
     SPELL_FOR_THE_ALLIANCE = 101101
 };
 
 constexpr uint8 MERCENARY_MIN_LEVEL = 20;
 constexpr uint32 MERCENARY_FACTION_TEMPLATE = 1163;
-constexpr int32 MERCENARY_CRIMINAL_DURATION = 8 * MINUTE * IN_MILLISECONDS;
 constexpr Milliseconds TEAM_BATTLE_RECHECK_DELAY = 1s;
 thread_local Player const* standingDown = nullptr;
 
@@ -105,6 +103,11 @@ struct Retaliation final : DataMap::Base
     std::unordered_set<ObjectGuid> Mercenaries;
 };
 
+bool GroupedWithMercenaryViewer(Player const* player, Player const* viewer)
+{
+    return player && viewer && player != viewer && ActiveMercenary(viewer) && player->IsInRaidWith(viewer);
+}
+
 bool ShowsHostileTo(Player const* player, Player const* viewer)
 {
     if (!player || !viewer || player == viewer || ActiveMercenary(player) || !IsPvPRuleset(player) ||
@@ -139,7 +142,7 @@ bool ShowsFreeForAllTo(Player const* player, Player const* viewer)
     if (!player || !viewer || player->HasAura(SPELL_MERCENARY) || !IsPvPRuleset(player) ||
         player->pvpInfo.IsInNoPvPArea || player->IsGameMaster() || InTeamBattle(player))
         return false;
-    return viewer == player || ActiveMercenary(viewer);
+    return ActiveMercenary(viewer);
 }
 
 void RefreshRulesetPlayersFor(Player* mercenary)
@@ -343,18 +346,28 @@ public:
 
     void OnPatchValuesUpdate(Unit const* unit, ByteBuffer& data, BuildValuesCachePosPointers& pos, Player* target) override
     {
-        if (pos.UnitFieldFactionTemplatePos >= 0 && unit && target)
+        if (!unit || !target)
+            return;
+
+        Player const* owner = unit->GetCharmerOrOwnerPlayerOrPlayerItself();
+        bool const allied = GroupedWithMercenaryViewer(owner, target);
+        if (pos.UnitFieldFactionTemplatePos >= 0)
         {
-            Player const* owner = unit->GetCharmerOrOwnerPlayerOrPlayerItself();
-            if (owner && ActiveMercenary(owner) && (owner == target || !InMercenaryWar(target)))
+            if (allied)
+                data.put(pos.UnitFieldFactionTemplatePos, RaceFaction(target));
+            else if (owner && ActiveMercenary(owner) && (owner == target || !InMercenaryWar(target)))
                 data.put(pos.UnitFieldFactionTemplatePos, RaceFaction(owner));
             else if (ShowsHostileTo(owner, target))
                 data.put(pos.UnitFieldFactionTemplatePos, MERCENARY_FACTION_TEMPLATE);
         }
-        if (pos.UnitFieldBytes2Pos < 0 || !unit || !ShowsFreeForAllTo(unit->ToPlayer(), target))
+        if (pos.UnitFieldBytes2Pos < 0)
             return;
         uint32 const bytes = data.read<uint32>(pos.UnitFieldBytes2Pos);
-        data.put(pos.UnitFieldBytes2Pos, bytes | (uint32(UNIT_BYTE2_FLAG_FFA_PVP) << 8));
+        uint32 const freeForAll = uint32(UNIT_BYTE2_FLAG_FFA_PVP) << 8;
+        if (allied)
+            data.put(pos.UnitFieldBytes2Pos, bytes & ~freeForAll);
+        else if (ShowsFreeForAllTo(unit->ToPlayer(), target))
+            data.put(pos.UnitFieldBytes2Pos, bytes | freeForAll);
     }
 };
 
@@ -389,8 +402,8 @@ class ascension_mercenary_player : public PlayerScript
 public:
     ascension_mercenary_player()
         : PlayerScript("ascension_mercenary_player", {PLAYERHOOK_ON_LOGIN, PLAYERHOOK_ON_LEVEL_CHANGED,
-                                                      PLAYERHOOK_ON_PVP_KILL, PLAYERHOOK_ON_FFA_PVP_STATE_UPDATE,
-                                                      PLAYERHOOK_ON_MAP_CHANGED, PLAYERHOOK_ON_UPDATE_AREA})
+                                                      PLAYERHOOK_ON_FFA_PVP_STATE_UPDATE, PLAYERHOOK_ON_MAP_CHANGED,
+                                                      PLAYERHOOK_ON_UPDATE_AREA})
     {
     }
 
@@ -412,19 +425,6 @@ public:
     {
         if (!result && player && player != standingDown && ActiveMercenary(player))
             SetMercenaryFreeForAll(player);
-    }
-
-    void OnPlayerPVPKill(Player* killer, Player* killed) override
-    {
-        if (!killer || !killed || !ActiveMercenary(killer) || killer->GetTeamId() != killed->GetTeamId())
-            return;
-
-        killer->CastSpell(killer, SPELL_MERCENARY_CRIMINAL, true);
-        if (Aura* aura = killer->GetAura(SPELL_MERCENARY_CRIMINAL))
-        {
-            aura->SetMaxDuration(MERCENARY_CRIMINAL_DURATION);
-            aura->SetDuration(MERCENARY_CRIMINAL_DURATION);
-        }
     }
 
 private:
@@ -483,6 +483,12 @@ public:
 bool AscensionMercenary::Active(Player const* player)
 {
     return ActiveMercenary(player);
+}
+
+bool AscensionMercenary::StruckFirst(Player const* attacker, Player const* mercenary)
+{
+    Retaliation const* state = attacker->CustomData.Get<Retaliation>(RetaliationKey);
+    return state && state->Mercenaries.contains(mercenary->GetGUID());
 }
 
 void AddSC_AscensionMercenary()

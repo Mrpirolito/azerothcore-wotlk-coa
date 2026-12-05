@@ -36,6 +36,7 @@
 #include "LocalLevelScaling.h"
 #include "Log.h"
 #include "LootMgr.h"
+#include "Map.h"
 #include "ObjectMgr.h"
 #include "Opcodes.h"
 #include "Pet.h"
@@ -302,7 +303,8 @@ Creature::Creature(): Unit(), MovableMapObject(), m_groupLootTimer(0), lootingGr
     m_spawnId(0), m_equipmentId(0), m_originalEquipmentId(0), m_alreadyCallForHelp(false), m_AlreadyCallAssistance(false),
     m_AlreadySearchedAssistance(false), m_regenHealth(true), m_regenPower(true), m_AI_locked(false), m_meleeDamageSchoolMask(SPELL_SCHOOL_MASK_NORMAL), m_originalEntry(0), _gossipMenuId(0), m_moveInLineOfSightDisabled(false), m_moveInLineOfSightStrictlyDisabled(false),
     m_homePosition(), m_transportHomePosition(), m_creatureInfo(nullptr), m_creatureData(nullptr), m_detectionDistance(20.0f),_sparringPct(0.0f), m_waypointID(0), m_path_id(0), m_formation(nullptr), m_lastLeashExtensionTime(nullptr),
-    _isMissingSwimmingFlagOutOfCombat(false), m_assistanceTimer(0), _playerDamageReq(0), _damagedByPlayer(false), _highestPlayerAttackerLevel(0), _isCombatMovementAllowed(true)
+    _isMissingSwimmingFlagOutOfCombat(false), m_assistanceTimer(0), _playerDamageReq(0), _damagedByPlayer(false), _highestPlayerAttackerLevel(0), _isCombatMovementAllowed(true),
+    m_registeredGameEventHook(false)
 {
     m_regenTimer = CREATURE_REGEN_INTERVAL;
     m_valuesCount = UNIT_END;
@@ -346,6 +348,8 @@ void Creature::AddToWorld()
         Motion_Initialize();
 
         GetMap()->GetObjectsStore().Insert<Creature>(GetGUID(), this);
+        if (GetMap()->IsScriptedPrivateInstance())
+            m_LootMode = 0;
         if (m_spawnId)
         {
             GetMap()->GetCreatureBySpawnIdStore().insert(std::make_pair(m_spawnId, this));
@@ -386,6 +390,8 @@ void Creature::RemoveFromWorld()
 
         if (Transport* transport = GetTransport())
             transport->RemovePassenger(this, true);
+
+        UnregisterGameEventHook();
 
         Unit::RemoveFromWorld();
 
@@ -1163,6 +1169,8 @@ bool Creature::AIM_Initialize(CreatureAI* ai)
         return false;
     }
 
+    UnregisterGameEventHook();
+
     UnitAI* oldAI = i_AI;
 
     Motion_Initialize();
@@ -1171,8 +1179,43 @@ bool Creature::AIM_Initialize(CreatureAI* ai)
     delete oldAI;
     IsAIEnabled = true;
     i_AI->InitializeAI();
+    UpdateGameEventHookRegistration();
 
     return true;
+}
+
+void Creature::UpdateGameEventHookRegistration()
+{
+    bool const shouldRegister = IsInWorld() && !IsDuringRemoveFromWorld() &&
+        AI() && AI()->HasGameEventHooks();
+    if (shouldRegister == m_registeredGameEventHook)
+        return;
+
+    Map* map = FindMap();
+    if (!map)
+        return;
+
+    if (shouldRegister)
+    {
+        map->RegisterGameEventCreature(GetGUID());
+        m_registeredGameEventHook = true;
+    }
+    else
+    {
+        map->UnregisterGameEventCreature(GetGUID());
+        m_registeredGameEventHook = false;
+    }
+}
+
+void Creature::UnregisterGameEventHook()
+{
+    if (!m_registeredGameEventHook)
+        return;
+
+    if (Map* map = FindMap())
+        map->UnregisterGameEventCreature(GetGUID());
+
+    m_registeredGameEventHook = false;
 }
 
 void Creature::Motion_Initialize()
@@ -1358,6 +1401,36 @@ Group* Creature::GetLootRecipientGroup() const
     if (!m_lootRecipientGroup)
         return nullptr;
     return sGroupMgr->GetGroupByGUID(m_lootRecipientGroup);
+}
+
+void Creature::SetLootMode(uint16 lootMode)
+{
+    if (Map const* map = FindMap(); map && map->IsScriptedPrivateInstance())
+    {
+        m_LootMode = 0;
+        return;
+    }
+    m_LootMode = lootMode;
+}
+
+void Creature::AddLootMode(uint16 lootMode)
+{
+    if (Map const* map = FindMap(); map && map->IsScriptedPrivateInstance())
+    {
+        m_LootMode = 0;
+        return;
+    }
+    m_LootMode |= lootMode;
+}
+
+void Creature::ResetLootMode()
+{
+    if (Map const* map = FindMap(); map && map->IsScriptedPrivateInstance())
+    {
+        m_LootMode = 0;
+        return;
+    }
+    m_LootMode = LOOT_MODE_DEFAULT;
 }
 
 void Creature::SetLootRecipient(Unit* unit, bool withGroup)
@@ -1643,7 +1716,7 @@ void Creature::SaveToDB(uint32 mapid, uint8 spawnMask, uint32 phaseMask)
     sScriptMgr->OnCreatureSaveToDB(this);
 }
 
-void Creature::SelectLevel(bool changelevel)
+void Creature::SelectLevel(bool changelevel, bool resetPlayerDamageReq)
 {
     CreatureTemplate const* cInfo = GetCreatureTemplate();
 
@@ -1691,7 +1764,8 @@ void Creature::SelectLevel(bool changelevel)
     SetCreateHealth(health);
     SetMaxHealth(health);
     SetHealth(health);
-    ResetPlayerDamageReq();
+    if (resetPlayerDamageReq)
+        ResetPlayerDamageReq();
 
     // mana
     uint32 mana = stats->GenerateMana(cInfo);
@@ -2941,7 +3015,7 @@ bool Creature::CanCreatureAttack(Unit const* victim, bool skipDistCheck) const
 
     if (!GetCharmerOrOwnerGUID().IsPlayer())
     {
-        if (GetMap()->IsDungeon())
+        if (GetMap()->IsDungeon() || GetMap()->IsScriptedPrivateInstance())
             return true;
 
         float visibility = std::max<float>(GetVisibilityRange(), victim->GetVisibilityRange());
@@ -4215,6 +4289,13 @@ void Creature::ResetPlayerDamageReq()
     _damagedByPlayer = false;
     _highestPlayerAttackerLevel = 0;
     _directPlayerAttackers.clear();
+}
+
+void Creature::RescalePlayerDamageReq(uint32 previousMaxHealth)
+{
+    if (previousMaxHealth)
+        _playerDamageReq = uint32(std::min<uint64>(uint64(_playerDamageReq) * GetMaxHealth() / previousMaxHealth,
+            std::numeric_limits<uint32>::max()));
 }
 
 uint32 Creature::GetPlayerDamageReq() const

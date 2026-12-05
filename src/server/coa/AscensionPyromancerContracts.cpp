@@ -1,4 +1,5 @@
 /* Copyright (C) 2016+ AzerothCore, GNU AGPL v3. */
+#include "AscensionBattlegroundCombat.h"
 #include "AscensionPyromancer.h"
 #include "AscensionPyromancerData.h"
 #include "DBCStores.h"
@@ -17,6 +18,11 @@ void ApplyContracts(SpellInfo* info)
         return;
     if ((info->Id == 680369 || info->Id == 280586) && info->Effects[EFFECT_1].IsAura(SPELL_AURA_MOD_ROOT))
         info->AttributesCu &= ~SPELL_ATTR0_CU_NEGATIVE;
+    if (info->Id == 900755)
+    {
+        info->DurationEntry = sSpellDurationStore.LookupEntry(21);
+        return;
+    }
     if (info->SpellFamilyName != 30)
         return;
     uint32 id = info->Id;
@@ -128,8 +134,11 @@ void ApplyContracts(SpellInfo* info)
         mod(0, SPELL_AURA_ADD_PCT_MODIFIER, 0, SPELLMOD_CASTING_TIME, flag96(2097152, 0, 0));
         info->StackAmount = 1;
     }
-    if (id == 900755)
-        info->DurationEntry = sSpellDurationStore.LookupEntry(21);
+    if (id == 300755)
+    {
+        dummy(1);
+        info->Effects[1].Amplitude = 0;
+    }
     if (id == 806783)
         info->Effects[0].SpellClassMask = flag96(2, 0, 1048576);
     if (id == 802804)
@@ -211,6 +220,10 @@ class pyromancer_scaling : public UnitScript
     void ModifySpellEffectBaseValue(Unit const* caster, SpellInfo const* info, uint8 index, float& value) override
     {
         Player* player = Owner(caster);
+        if (info && info->Id == 680366 && index == EFFECT_0 && caster)
+            if (Aura const* emberheart = caster->GetAura(680378))
+                if (Player* source = Owner(emberheart->GetCaster()))
+                    player = source;
         if (!player || !info)
             return;
         for (auto const& row : PyromancerCoefficients)
@@ -223,9 +236,10 @@ class pyromancer_scaling : public UnitScript
                     player->ApplySpellMod(info->Id, SPELLMOD_BONUS_MULTIPLIER, percent);
                     sp = percent / 100;
                 }
-                value += sp * std::max(0, player->SpellBaseDamageBonusDone(SPELL_SCHOOL_MASK_FIRE)) +
-                         row.spirit * player->GetStat(STAT_SPIRIT) +
-                         row.healing * std::max(0, player->SpellBaseHealingBonusDone(SPELL_SCHOOL_MASK_FIRE));
+                AscensionBattlegroundCombat::StatTermReader const terms(player, info, index);
+                value += sp * std::max(0, terms.SpellPower(SPELL_SCHOOL_MASK_FIRE)) +
+                         row.spirit * terms.Stat(STAT_SPIRIT) +
+                         row.healing * std::max(0, terms.HealingPower(SPELL_SCHOOL_MASK_FIRE));
             }
         if ((info->Id == 680370 || info->Id == 680371) && !index)
             value *= 1 + State(player).ignis * Amount(680382) / 100.0f;

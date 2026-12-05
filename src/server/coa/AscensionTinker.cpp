@@ -27,6 +27,7 @@ namespace
 {
 std::unordered_map<ObjectGuid, std::unique_ptr<TinkerState>> states;
 std::shared_mutex stateMutex;
+thread_local Player* nanobotSource = nullptr;
 }
 Player* Owner(Unit const* unit)
 {
@@ -36,6 +37,18 @@ Player* Owner(Unit const* unit)
     if (!player && unit->GetOwner())
         player = unit->GetOwner()->ToPlayer();
     return player && player->getClass() == CLASS_TINKER ? player : nullptr;
+}
+ScopedNanobotSource::ScopedNanobotSource(Player* source) : previous(nanobotSource)
+{
+    nanobotSource = source;
+}
+ScopedNanobotSource::~ScopedNanobotSource()
+{
+    nanobotSource = previous;
+}
+Player* ActiveNanobotSource()
+{
+    return nanobotSource;
 }
 TinkerState& State(Player* player)
 {
@@ -292,9 +305,7 @@ void ActivateModule(Player* player, uint32 id)
     auto previous = state.moduleTargets;
     state.moduleTargets.clear();
     state.module = id;
-    SetHelper(player,707495,true);
-    if (Aura* aura = player->GetAura(707495))
-        aura->SetScriptValue(707495,id);
+    player->RemoveAurasDueToSpell(707495);
     for (ObjectGuid guid : previous)
         if (Player* ally = ObjectAccessor::FindPlayer(guid))
             for (uint32 other : TinkerModules)
@@ -381,6 +392,7 @@ void Refresh(Player* player)
         player->RemoveAurasDueToSpell(707251);
     if (!player->HasAura(572545) || !player->HasAura(653232))
         player->RemoveAurasDueToSpell(653282);
+    player->RemoveAurasDueToSpell(707495);
     state.refreshing = false;
 }
 }

@@ -72,6 +72,8 @@
 #include "AscensionDungeonRelease.h"
 #include "AscensionSpecLoot.h"
 #include "CoADungeonCompletion.h"
+#include "CoADungeonTuning.h"
+#include "CoAEconomyLog.h"
 #include "SpellAuras.h"
 #include "SpellMgr.h"
 #include "SpellScript.h"
@@ -750,16 +752,63 @@ namespace
     {
         uint32 coins = 0;
         uint32 caches = 0;
+        uint32 coinCap = 0;
+        uint32 cacheCap = 0;
     };
+
+    int64 DaysFromCivil(int32 year, uint32 month, uint32 day)
+    {
+        year -= month <= 2;
+        int32 const era = (year >= 0 ? year : year - 399) / 400;
+        uint32 const yoe = uint32(year - era * 400);
+        uint32 const doy = (153 * (month + (month > 2 ? -3 : 9)) + 2) / 5 + day - 1;
+        uint32 const doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+        return int64(era) * 146097 + int64(doe) - 719468;
+    }
+
+    uint32 CalendarWeekToCapWeek(uint32 calendarWeek)
+    {
+        uint32 const week = calendarWeek / 100;
+        int32 const year = 2000 + int32(calendarWeek % 100);
+        if (!week || week > 53)
+            return 0;
+        auto firstMonday = [](int32 isoYear)
+        {
+            int64 const january4 = DaysFromCivil(isoYear, 1, 4);
+            return january4 - (january4 + 3) % 7;
+        };
+        int64 const tuesday = firstMonday(year) + int64(week - 1) * 7 + 1;
+        if (tuesday >= firstMonday(year + 1))
+            return 0;
+        return uint32((tuesday - 5) / 7);
+    }
+
+    uint32 CapStartWeek()
+    {
+        if (uint32 const configured = sConfigMgr->GetOption<uint32>("MythicPlus.Caps.StartWeek", 0))
+            if (uint32 const week = CalendarWeekToCapWeek(configured))
+                return std::min(week, CurrentWeek());
+        if (QueryResult result = CharacterDatabase.Query("SELECT MIN(week) FROM coa_mythic_weekly"))
+            if (!(*result)[0].IsNull())
+                return std::min((*result)[0].Get<uint32>(), CurrentWeek());
+        return CurrentWeek();
+    }
+
+    uint32 WeeklyCoinCap() { return sConfigMgr->GetOption<uint32>("MythicPlus.Coins.WeeklyCap", 5500); }
+    uint32 WeeklyCacheCap() { return sConfigMgr->GetOption<uint32>("MythicPlus.Caches.WeeklyCap", 80); }
 
     Weekly GetWeekly(ObjectGuid guid)
     {
         Weekly weekly;
-        if (QueryResult result = CharacterDatabase.Query("SELECT coins, caches FROM coa_mythic_weekly WHERE guid = {} AND week = {}",
-            guid.GetCounter(), CurrentWeek()))
+        uint32 const startWeek = CapStartWeek();
+        uint32 const weeks = CurrentWeek() - startWeek + 1;
+        weekly.coinCap = WeeklyCoinCap() * weeks;
+        weekly.cacheCap = WeeklyCacheCap() * weeks;
+        if (QueryResult result = CharacterDatabase.Query("SELECT COALESCE(SUM(coins), 0), COALESCE(SUM(caches), 0) "
+            "FROM coa_mythic_weekly WHERE guid = {} AND week >= {}", guid.GetCounter(), startWeek))
         {
-            weekly.coins = (*result)[0].Get<uint32>();
-            weekly.caches = (*result)[1].Get<uint32>();
+            weekly.coins = uint32((*result)[0].Get<uint64>());
+            weekly.caches = uint32((*result)[1].Get<uint64>());
         }
         return weekly;
     }
@@ -770,9 +819,6 @@ namespace
             "ON DUPLICATE KEY UPDATE coins = coins + VALUES(coins), caches = caches + VALUES(caches)",
             guid.GetCounter(), CurrentWeek(), coins, caches);
     }
-
-    uint32 WeeklyCoinCap() { return sConfigMgr->GetOption<uint32>("MythicPlus.Coins.WeeklyCap", 5500); }
-    uint32 WeeklyCacheCap() { return sConfigMgr->GetOption<uint32>("MythicPlus.Caches.WeeklyCap", 80); }
 
     // Highest keystone level a character finished in time.
     uint32 GetBestLevel(ObjectGuid guid)
@@ -809,7 +855,7 @@ namespace
             : sConfigMgr->GetOption<uint32>("MythicPlus.CoinItem", 1414500);
         uint32 const perLevel = sConfigMgr->GetOption<uint32>("MythicPlus.CoinsPerLevel", 50);
         Weekly const weekly = GetWeekly(player->GetGUID());
-        uint32 const cap = WeeklyCoinCap();
+        uint32 const cap = weekly.coinCap;
         uint32 const base = perLevel * level;
         uint32 const bonus = base * bonusPercent / 100;
         if (bonus)
@@ -1072,16 +1118,19 @@ namespace
             SendTimer(player, run);
             SendState(player, run, run.state);
 
-            for (uint32 i = 0; i < caches; ++i)
-                for (Reward const& r : g_rewards)
-                    if (run.level >= r.levelMin && run.level <= r.levelMax)
-                        Give(player, r.item, r.count);
-            if (caches)
-                Give(player, CacheForLevel(run.level), caches);
-            if (timed)
             {
-                SetBestLevel(player->GetGUID(), run.level);
-                GiveCoins(player, run.level, bonusPercent, run.dungeon.expansion);
+                CoAEconomyLog::GainScope scope(player, CoAEconomyLog::Tag(CoAEconomyEvent::Reward, CoAGrantSource::MythicPlus));
+                for (uint32 i = 0; i < caches; ++i)
+                    for (Reward const& r : g_rewards)
+                        if (run.level >= r.levelMin && run.level <= r.levelMax)
+                            Give(player, r.item, r.count);
+                if (caches)
+                    Give(player, CacheForLevel(run.level), caches);
+                if (timed)
+                {
+                    SetBestLevel(player->GetGUID(), run.level);
+                    GiveCoins(player, run.level, bonusPercent, run.dungeon.expansion);
+                }
             }
 
             if (player->GetGUID() == run.owner)
@@ -1213,6 +1262,7 @@ namespace
         run.state = STATE_COUNTDOWN;
         run.countdownMs = COUNTDOWN_MS;
         Ascension::BattleResurrection::StartMythicPlusRun(map);
+        DungeonTuning::OnMythicPlusStart(map);
         ScaleForces(map->GetId(), uint32(map->GetDifficulty()), run);
 
 
@@ -2006,10 +2056,10 @@ public:
             if (itr == MYTHICAL_CACHES.end())
                 return false;
             Weekly const weekly = GetWeekly(player->GetGUID());
-            if (weekly.caches >= WeeklyCacheCap())
+            if (weekly.caches >= weekly.cacheCap)
             {
-                ChatHandler(player->GetSession()).PSendSysMessage("You have opened {} of {} Mythical Caches this week.",
-                    weekly.caches, WeeklyCacheCap());
+                ChatHandler(player->GetSession()).PSendSysMessage("You have opened {} of {} Mythical Caches so far.",
+                    weekly.caches, weekly.cacheCap);
                 return true;
             }
             rewards.push_back(RandomForSpecialization(player, g_mythicItems[uint32(itr - MYTHICAL_CACHES.begin()) + 1]));
@@ -2033,13 +2083,17 @@ public:
 
         uint32 one = 1;
         player->DestroyItemCount(item, one, true);
-        for (uint32 reward : rewards)
-            Give(player, reward, 1);
+        {
+            CoAEconomyLog::GainScope scope(player, CoAEconomyLog::Tag(CoAEconomyEvent::CacheOpen, entry));
+            for (uint32 reward : rewards)
+                Give(player, reward, 1);
+        }
         if (!spoils)
         {
             AddWeekly(player->GetGUID(), 0, 1);
-            ChatHandler(player->GetSession()).PSendSysMessage("Mythical Caches opened this week: {} / {}.",
-                GetWeekly(player->GetGUID()).caches, WeeklyCacheCap());
+            Weekly const weekly = GetWeekly(player->GetGUID());
+            ChatHandler(player->GetSession()).PSendSysMessage("Mythical Caches opened: {} / {}.",
+                weekly.caches, weekly.cacheCap);
         }
         return true;
     }
@@ -2071,6 +2125,7 @@ public:
         {
             if (difficulty == 2 || sLFGMgr->selectedRandomLfgDungeon(player->GetGUID()))
                 return;
+            CoAEconomyLog::GainScope scope(player, CoAEconomyLog::Tag(CoAEconomyEvent::Reward, CoAGrantSource::DungeonBoss));
             Give(player, ITEM_SPOILS_HEROIC, 1);
         });
         LOG_INFO("module", "Dungeon spoils: map {} difficulty {} instance {} completed (dungeon {})", map->GetId(),
@@ -2218,12 +2273,14 @@ namespace
         uint8 const bag = item->GetBagSlot();
         uint8 const slot = item->GetSlot();
         bool const equipped = item->IsEquipped();
+        CoAEconomyRow const tag = CoAEconomyLog::Tag(CoAEconomyEvent::Reward, CoAGrantSource::MythicPlus, item->GetEntry(), 1);
         player->DestroyItem(bag, slot, true);
         if (equipped)
         {
-            player->EquipNewItem(slot, newEntry, true);
+            CoAEconomyLog::Gained(player, tag, player->EquipNewItem(slot, newEntry, true), 1);
             return;
         }
+        CoAEconomyLog::GainScope scope(player, tag);
         ItemPosCountVec dest;
         if (player->CanStoreNewItem(bag, slot, dest, newEntry, 1) == EQUIP_ERR_OK)
             player->StoreNewItem(dest, newEntry, true);
@@ -2240,6 +2297,9 @@ namespace
             return false;
         }
         player->DestroyItemCount(coinItem, coins, true);
+        if (coins)
+            CoAEconomyLog::Queue(player, CoAEconomyLog::Tag(CoAEconomyEvent::StoreBuy, CoAGrantSource::MythicPlus,
+                coinItem, coins));
         return true;
     }
 
@@ -2257,11 +2317,13 @@ namespace
         }
         uint32 const value = RecycleValue(itr->second.second);
         Weekly const weekly = GetWeekly(player->GetGUID());
-        if (weekly.coins + value > WeeklyCoinCap())
+        if (weekly.coins + value > weekly.coinCap)
         {
-            ChatHandler(player->GetSession()).PSendSysMessage("You have reached the weekly cap of {} Mythic Coins.", WeeklyCoinCap());
+            ChatHandler(player->GetSession()).PSendSysMessage("You have reached the cap of {} Mythic Coins.", weekly.coinCap);
             return false;
         }
+        CoAEconomyLog::GainScope scope(player, CoAEconomyLog::Tag(CoAEconomyEvent::Reward, CoAGrantSource::MythicPlus,
+            item->GetEntry(), 1));
         player->DestroyItem(item->GetBagSlot(), item->GetSlot(), true);
         Give(player, sConfigMgr->GetOption<uint32>("MythicPlus.CoinItem", 1414500), value);
         AddWeekly(player->GetGUID(), value, 0);
@@ -2347,9 +2409,9 @@ private:
     {
         Weekly const weekly = GetWeekly(player->GetGUID());
         AddGossipItemFor(player, GOSSIP_ICON_MONEY_BAG, Opt("inv_legion_chest_legionfall", Acore::StringFormat("Mythical Caches Opened: {} / {}", weekly.caches,
-            WeeklyCacheCap()), 30), MENU_MAIN, 0);
+            weekly.cacheCap), 30), MENU_MAIN, 0);
         AddGossipItemFor(player, GOSSIP_ICON_MONEY_BAG, Opt("timelesscoin", Acore::StringFormat("Mythic Coins Obtained: {} / {}", weekly.coins,
-            WeeklyCoinCap()), 30), MENU_MAIN, 0);
+            weekly.coinCap), 30), MENU_MAIN, 0);
         AddGossipItemFor(player, GOSSIP_ICON_BATTLE, Opt("inv_relics_hourglass", Acore::StringFormat("Highest Mythic Level Completed: {}\n",
             GetBestLevel(player->GetGUID())), 30), MENU_MAIN, 0);
     }
@@ -2590,6 +2652,7 @@ public:
         for (Player* target : BoonTargets(player))
         {
             uint32 const boon = MYTHICAL_BOON_ITEMS[urand(0, MYTHICAL_BOON_ITEMS.size() - 1)];
+            CoAEconomyLog::GainScope scope(target, CoAEconomyLog::Tag(CoAEconomyEvent::Reward, CoAGrantSource::MythicPlus));
             target->AddItem(boon, 1);
         }
         creature->DespawnOrUnsummon(0ms, 7 * 24h);

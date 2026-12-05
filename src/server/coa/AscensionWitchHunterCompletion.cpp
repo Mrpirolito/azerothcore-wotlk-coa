@@ -1,5 +1,6 @@
 /* Copyright (C) 2016+ AzerothCore, GNU AGPL v3. */
 
+#include "AscensionBattlegroundCombat.h"
 #include "AscensionWitchHunterCompletion.h"
 #include "AscensionWitchHunterCoefficients.h"
 #include "CellImpl.h"
@@ -239,6 +240,10 @@ void ApplyContracts(SpellInfo* info)
         info->Effects[EFFECT_1].ApplyAuraName = SPELL_AURA_ASCENSION_MOD_IGNORE_ARMOR_PCT;
     if (id == 807733 && info->Effects[EFFECT_1].ApplyAuraName == SPELL_AURA_MOD_DAMAGE_PERCENT_TAKEN)
         info->Effects[EFFECT_1].ApplyAuraName = SPELL_AURA_SCHOOL_ABSORB;
+    if (id == 807733 && info->Effects[EFFECT_2].ApplyAuraName == SPELL_AURA_MOD_THREAT &&
+        info->Effects[EFFECT_2].BasePoints == 74 && info->Effects[EFFECT_2].RealPointsPerLevel == 0.5f &&
+        info->Effects[EFFECT_2].MiscValue == 125)
+        info->Effects[EFFECT_2].Effect = 0;
     if (id == 707535)
     {
         info->Effects[EFFECT_0].ApplyAuraName = SPELL_AURA_MOD_SPELL_DAMAGE_OF_STAT_PERCENT;
@@ -252,6 +257,18 @@ void ApplyContracts(SpellInfo* info)
         info->Effects[EFFECT_2].TriggerSpell = 680386;
     if (Dusk(info) || id == 680230)
         info->AttributesEx3 &= ~SPELL_ATTR3_REQUIRES_OFF_HAND_WEAPON;
+    if (id == 680230)
+    {
+        info->Effects[EFFECT_0].BasePoints = 0;
+        info->Effects[EFFECT_0].DieSides = 0;
+        info->Effects[EFFECT_0].RealPointsPerLevel = 0.0f;
+        if (info->Effects[EFFECT_1].TriggerSpell == 802842)
+            info->Effects[EFFECT_1].Effect = 0;
+        if (info->Effects[EFFECT_2].TriggerSpell == 802007)
+            info->Effects[EFFECT_2].Effect = 0;
+    }
+    if (id == 523510)
+        info->MaxAffectedTargets = 0;
     if (Heartseeking(info))
         info->Effects[EFFECT_2].TriggerSpell = 807316;
     if (Quickdraw(info) && info->Effects[EFFECT_2].TriggerSpell == 680235)
@@ -511,44 +528,7 @@ namespace
 {
 using namespace AscensionWitchHunter;
 
-constexpr uint32 SPELL_AUTO_SHOT = 75;
-constexpr float AUTO_SHOT_TOOLTIP_RANGED_HASTE_PCT = 15.0f;
-constexpr char const* AutoShotHasteKey = "witch_hunter_auto_shot_haste";
 constexpr int32 GUARANTEED_MELEE_MISS = 10001;
-
-struct AutoShotHasteApplied final : DataMap::Base
-{
-};
-
-void SyncAutoShotHaste(Player* player)
-{
-    bool const applied = player->CustomData.Get<AutoShotHasteApplied>(AutoShotHasteKey) != nullptr;
-    bool const wanted = player->getClass() == CLASS_WITCH_HUNTER && player->HasSpell(SPELL_AUTO_SHOT);
-    if (applied == wanted)
-        return;
-
-    player->ApplyAttackTimePercentMod(RANGED_ATTACK, AUTO_SHOT_TOOLTIP_RANGED_HASTE_PCT, wanted);
-    if (wanted)
-        player->CustomData.Set(AutoShotHasteKey, new AutoShotHasteApplied());
-    else
-        player->CustomData.Erase(AutoShotHasteKey);
-}
-
-class witch_hunter_auto_shot_haste : public PlayerScript
-{
-  public:
-    witch_hunter_auto_shot_haste()
-        : PlayerScript("witch_hunter_auto_shot_haste",
-                       {PLAYERHOOK_ON_LOGIN, PLAYERHOOK_ON_LEARN_SPELL, PLAYERHOOK_ON_FORGOT_SPELL})
-    {
-    }
-
-    void OnPlayerLogin(Player* player) override { SyncAutoShotHaste(player); }
-
-    void OnPlayerLearnSpell(Player* player, uint32) override { SyncAutoShotHaste(player); }
-
-    void OnPlayerForgotSpell(Player* player, uint32) override { SyncAutoShotHaste(player); }
-};
 
 class witch_hunter_resources : public PlayerScript
 {
@@ -618,11 +598,12 @@ class witch_hunter_scaling : public UnitScript
         for (WitchCoefficient const& c : WitchCoefficients)
             if (c.id == info->Id && c.effect == index)
             {
-                float sp = c.school == 34 ? std::max(player->SpellBaseDamageBonusDone(SPELL_SCHOOL_MASK_HOLY),
-                                                     player->SpellBaseDamageBonusDone(SPELL_SCHOOL_MASK_SHADOW))
-                                          : player->SpellBaseDamageBonusDone(SpellSchoolMask(c.school));
-                value += player->GetTotalAttackPowerValue(BASE_ATTACK) * c.ap +
-                         player->GetTotalAttackPowerValue(RANGED_ATTACK) * c.rap + std::max(0.0f, sp) * c.sp;
+                AscensionBattlegroundCombat::StatTermReader const terms(player, info, index);
+                float sp = c.school == 34 ? std::max(terms.SpellPower(SPELL_SCHOOL_MASK_HOLY),
+                                                     terms.SpellPower(SPELL_SCHOOL_MASK_SHADOW))
+                                          : terms.SpellPower(SpellSchoolMask(c.school));
+                value += terms.AttackPower(BASE_ATTACK) * c.ap + terms.AttackPower(RANGED_ATTACK) * c.rap +
+                         std::max(0.0f, sp) * c.sp;
             }
         if (Noctis(info) && !index)
             value += player->GetUInt32Value(PLAYER_FIELD_COMBAT_RATING_1 + CR_PARRY);
@@ -675,7 +656,6 @@ void AddAscensionWitchHunterCompletionScripts()
 {
     new witch_hunter_scaling();
     new witch_hunter_resources();
-    new witch_hunter_auto_shot_haste();
     new witch_hunter_wide_swings_grasp();
     RegisterSpellScript(spell_ascension_witch_hunter_copy);
 }

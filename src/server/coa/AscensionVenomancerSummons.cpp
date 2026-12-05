@@ -1,7 +1,6 @@
 /* Copyright (C) 2016+ AzerothCore, GNU AGPL v3. */
 #include "AscensionVenomancer.h"
 #include "DBCStores.h"
-#include "GameTime.h"
 #include "Map.h"
 #include "MotionMaster.h"
 #include "ObjectAccessor.h"
@@ -12,6 +11,7 @@
 #include "SpellAuras.h"
 #include "SpellMgr.h"
 #include "TemporarySummon.h"
+#include "WorldPacket.h"
 #include <algorithm>
 namespace AscensionVenomancer
 {
@@ -116,8 +116,11 @@ void ExitParasite(Player* player)
             Cast(player,host,807758);
     }
     SpellInfo const* info = sSpellMgr->GetSpellInfo(800921);
-    uint32 seconds = std::max(info->RecoveryTime,info->CategoryRecoveryTime) / 1000;
-    player->AddSpellCooldown(800921,0,uint32(GameTime::GetGameTime().count())+seconds,true);
+    uint32 cooldown = std::max(info->RecoveryTime,info->CategoryRecoveryTime);
+    player->AddSpellCooldown(800921,0,cooldown,true);
+    WorldPacket packet;
+    player->BuildCooldownPacket(packet,SPELL_COOLDOWN_FLAG_NONE,800921,cooldown);
+    player->SendDirectMessage(&packet);
     player->removeSpell(803537,SPEC_MASK_ALL,true);
     state.parasiteExit = false;
 }
@@ -218,9 +221,6 @@ struct npc_ascension_venomancer_summon : public ScriptedAI
                     {
                         activated = true;
                         Cast(player,enemy,803724);
-                        if (enemy->IsPlayer())
-                            if (Aura* root = enemy->GetAura(803724,owner))
-                                root->SetDuration(std::min(6000,root->GetDuration()));
                         Cast(player,enemy,807611);
                         Summon(player,enemy,807611);
                         me->DespawnOrUnsummon();

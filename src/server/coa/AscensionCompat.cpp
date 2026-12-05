@@ -7,6 +7,8 @@
 #include "AccountMgr.h"
 #include "AscensionAetherialReliquary.h"
 #include "AscensionAccountProgress.h"
+#include "AscensionClientDbcStream.h"
+#include "AscensionDisplayPatch.h"
 #include "AscensionFelsworn.h"
 #include "AscensionHighRiskPolicy.h"
 #include "AscensionRemovedSpellActionBars.h"
@@ -14,6 +16,7 @@
 #include "AscensionItemScaling.h"
 #include "AscensionPyromancer.h"
 #include "AscensionCultist.h"
+#include "AscensionVanityItems.h"
 #include "AscensionVenomancer.h"
 #include "AscensionTinker.h"
 #include "AscensionTinkerData.h"
@@ -56,8 +59,8 @@
 #include "AscensionAuraAmounts.h"
 #include "AscensionMountSpeed.h"
 #include "AscensionClientSpellPatches.h"
-#include "AscensionClientSpellRows.h"
 #include "DBCfmt.h"
+#include "CoALoginPrefetch.h"
 #include "AscensionClassTuning.h"
 #include "AscensionBarbarian.h"
 #include "AscensionBarbarianScaling.h"
@@ -67,10 +70,12 @@
 #include "AscensionLfgObjective.h"
 #include "AscensionLiveBaselineData.h"
 #include "AscensionRacialAbilities.h"
+#include "AscensionResilientConstitution.h"
 #include "AscensionPrimalistEarthquake.h"
 #include "AscensionPrimalistEarthshaping.h"
 #include "AscensionPrimalistSpiritBeast.h"
 #include "AscensionPrimalistWeapons.h"
+#include "AscensionFiregutEmblem.h"
 #include "AscensionRunemasterTalents.h"
 #include "AscensionRangerTalents.h"
 #include "AscensionChronomancerTalents.h"
@@ -95,6 +100,7 @@
 #include "Chat.h"
 #include "StringFormat.h"
 #include "ClientDBC.h"
+#include "CoAEconomyLog.h"
 #include "CommandScript.h"
 #include "ConfigValueCache.h"
 #include "DatabaseEnv.h"
@@ -138,6 +144,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <ctime>
+#include <exception>
 #include <filesystem>
 #include <fstream>
 #include <type_traits>
@@ -274,7 +281,7 @@ constexpr uint16 CMSG_CLAIM_TUTORIAL_REWARD = 0x06A8;
 
 constexpr std::array<uint16, 10> MODULE_EXTENSION_OPCODES = {
     0x0682, 0x0684,
-    0x05DA, 0x05DC, 0x0774,
+    0x05DA, 0x05DC, CMSG_COA_RESPAWN_AT_CHECKPOINT,
     CMSG_QUERY_VENDORED_ITEM_RECOVERY, CMSG_RECOVER_VENDORED_ITEM,
     CMSG_QUERY_DELETED_ITEM_RECOVERY, CMSG_RECOVER_DELETED_ITEM, CMSG_CLAIM_TUTORIAL_REWARD};
 
@@ -459,6 +466,25 @@ constexpr std::array<uint32, 18> BROKEN_COMPANION_SPELLS = {
 constexpr std::size_t COMPANION_SPELLS_PER_BATCH = 4;
 constexpr uint32 COMPANION_SPELL_BATCH_INTERVAL_MS = 200;
 
+enum AscensionItems : uint32
+{
+    ITEM_HEARTWOOD_KEY = 1041710,
+    ITEM_CUIRBOULLI_BOOTS = 2143,
+    ITEM_RED_RIBBONED_WRAPPING_PAPER = 5042,
+    ITEM_ASHEN_TABLET = 9302130,
+    ITEM_KEEPERS_SCROLL_AMANTHUL = 246199
+};
+
+constexpr std::array<uint32, 9> BUSHCRAFT_CRAFTED_ITEMS =
+{
+    10521, 10522, 10523, 10524, 10525, 10526, 10527, 10528, 1041704
+};
+
+constexpr std::array<uint32, 8> GOBLIN_SALVAGE_QUEST_ITEMS =
+{
+    9707001, 9707002, 9707003, 9707004, 9707005, 9707006, 9707007, 9707008
+};
+
 constexpr std::array<uint32, 2> GOBLIN_SALVAGE_FIELD_TESTING_QUESTS = { 176003, 176013 };
 constexpr float GOBLIN_SALVAGE_FIELD_TESTING_LOOT_REACH = 10.0f;
 
@@ -491,6 +517,7 @@ enum class AscensionCompatConfig {
   CLIENT_BOOLEAN_CONFIGS,
   CLIENT_INTEGER_CONFIGS,
   SEND_DISPLAY_PATCHES,
+  CLIENT_DBC_DIRECTORY,
   COLLECTIONS_FOR_BOTS,
   RANDOM_BOT_ACCOUNT_PREFIX,
   STARTER_VANITY_ITEMS,
@@ -548,6 +575,8 @@ public:
                          "CoA.AutoProgression", false);
     SetConfigValue<bool>(AscensionCompatConfig::SEND_DISPLAY_PATCHES,
                          "CoA.SendDisplayPatches", true);
+    SetConfigValue<std::string>(AscensionCompatConfig::CLIENT_DBC_DIRECTORY,
+                                "CoA.ClientDbcDirectory", "");
   }
 };
 
@@ -821,11 +850,12 @@ struct FelswornRiftGrant
     uint8 RequiredLevel;
 };
 
-constexpr std::array<FelswornRiftGrant, 3> FelswornHordeCapitalRifts =
+constexpr std::array<FelswornRiftGrant, 4> FelswornHordeCapitalRifts =
 {{
     {535598, 26},
     {535599, 30},
-    {535600, 36}
+    {535600, 36},
+    {535602, 40}
 }};
 
 struct SpellTaughtBySpell
@@ -897,75 +927,207 @@ UpdateEntriesRefusal SpecializationSwitchRefused(uint32 specializationId, std::s
 
 class AscensionClassService {
 public:
-  static AscensionClassService &Instance() {
-    static AscensionClassService instance;
-    return instance;
-  }
+    struct ClassProgressionIndex
+    {
+        std::vector<AscensionCompatData::CoATalentEntry const*> allTalents;
+        std::vector<AscensionCompatData::CoATalentEntry const*> paidTalents;
+        std::vector<AscensionCompatData::CoATalentEntry const*> automaticTalents;
+        std::vector<AscensionCompatData::CoATalentEntry const*> selectableFreeTalents;
+        std::unordered_set<uint32> entrySpells;
+        std::unordered_map<uint32, uint32> spellOwnerCount;
+        std::vector<AscensionCompatData::ClassSpell const*> classSpells;
+        std::vector<AscensionCompatData::ClassSpell const*> legacyClassSpells;
+        std::vector<AscensionLiveBaseline::Spell const*> baselineSpells;
+        std::unordered_set<uint32> baselineProficiencies;
+        std::unordered_set<uint32> unresolvedTrainerSpells;
+        std::vector<AscensionProgression::Rank const*> progressionRanks;
+        std::vector<AscensionCompatData::TaughtAbility const*> taughtAbilities;
+        std::vector<AscensionCompatData::TalentReplacement const*> talentReplacements;
+        std::unordered_map<uint32, std::vector<uint32>> talentProficienciesByProficiency;
+    };
+
+    struct ProgressionTables
+    {
+        std::array<ClassProgressionIndex, MAX_CLASSES> byClass{};
+        std::unordered_map<uint32, uint32> selectableFreeGroupByEntry;
+        std::unordered_set<uint32> sharedPaidEntries;
+        std::unordered_set<uint32> taughtParentSpells;
+        std::unordered_set<uint32> replacementParentSpells;
+        std::unordered_set<uint32> replacementOriginalRoots;
+        std::unordered_set<uint32> proficiencySpells;
+        std::unordered_set<uint32> talentProficiencySpells;
+        std::unordered_map<uint32, uint8> rankRequiredLevelBySpell;
+    };
+
+    struct ActiveBatch
+    {
+        uint32 guid = 0;
+        bool runProgression = false;
+        bool taughtDirty = false;
+        bool replacementsDirty = false;
+        bool proficienciesDirty = false;
+        bool echoesDirty = false;
+        bool fistsDirty = false;
+        bool primalistDirty = false;
+    };
+
+    struct DeferredSwitchCompletion
+    {
+        bool hasFirstActivationLog = false;
+        bool hasBarSpells = false;
+        std::set<uint32> barSpellsBefore;
+        bool hasSwitchNotice = false;
+        uint32 previousSpecialization = 0;
+        uint32 removed = 0;
+        uint32 restored = 0;
+        bool sendInitialActionButtons = false;
+    };
+
+    class ProgressionBatchScope
+    {
+    public:
+        ProgressionBatchScope(AscensionClassService& service, Player* player, bool syncProgressionOnExit);
+        ~ProgressionBatchScope();
+        ProgressionBatchScope(ProgressionBatchScope const&) = delete;
+        ProgressionBatchScope& operator=(ProgressionBatchScope const&) = delete;
+
+        void CancelProgressionSync();
+        uint32 Flush();
+
+    private:
+        AscensionClassService& _service;
+        Player* _player = nullptr;
+        ActiveBatch _storage;
+        ActiveBatch* _batch = nullptr;
+        ActiveBatch* _prev = nullptr;
+        bool _ownsBatch = false;
+        bool _flushed = false;
+    };
+
+    static AscensionClassService& Instance()
+    {
+        static AscensionClassService instance;
+        return instance;
+    }
+
+    static ProgressionTables const& GetProgressionTables()
+    {
+        static ProgressionTables const tables = BuildProgressionTables();
+        return tables;
+    }
+
+    void WarmupProgressionTables() const
+    {
+        (void)GetProgressionTables();
+    }
+
+    static ClassProgressionIndex const* ClassIndex(uint8 classId)
+    {
+        return classId < MAX_CLASSES ? &GetProgressionTables().byClass[classId] : nullptr;
+    }
+
+    ActiveBatch* ActiveBatchFor(Player const* player) const
+    {
+        if (!player)
+            return nullptr;
+        ActiveBatch* active = ActiveBatchSlot();
+        return active && active->guid == player->GetGUID().GetCounter() ? active : nullptr;
+    }
+
+    bool IsBatchActiveFor(Player const* player) const
+    {
+        return ActiveBatchFor(player) != nullptr;
+    }
 
   uint32 SynchronizeProgression(Player *player, bool explicitRequest = false) {
     if (!IsAscensionCustomClass(player))
       return 0;
 
+    ClassProgressionIndex const* cls = ClassIndex(player->getClass());
+    if (!cls)
+      return 0;
+
+    ProgressionBatchScope batch(*this, player, false);
     StorePurchasedRanks(player);
 
     uint32 const activeSpec = GetActiveSpecialization(player);
     AscensionClassTuning::Synchronize(player, activeSpec, true);
     auto const racialSpells = GetAscensionRacialSpells(player);
-    auto selectedTalentOwns = [player, activeSpec](uint32 spellId)
+
+    std::unordered_set<uint32> allowedBaselineSpells;
+    for (AscensionLiveBaseline::Spell const* entry : cls->baselineSpells)
+      if (!entry->RaceId || entry->RaceId == player->getRace())
+        allowedBaselineSpells.insert(entry->SpellId);
+
+    std::unordered_set<uint32> allowedClassSpells;
+    for (AscensionCompatData::ClassSpell const* entry : cls->classSpells)
+      if (entry->RequiredLevel <= player->GetLevel())
+        allowedClassSpells.insert(entry->SpellId);
+
+    std::unordered_set<uint32> ownedTalentSpells;
+    for (AscensionCompatData::CoATalentEntry const* entry : cls->paidTalents)
     {
-      uint32 const root = sSpellMgr->GetFirstSpellInChain(spellId);
-      return std::any_of(AscensionCompatData::CoATalentEntries.begin(),
-          AscensionCompatData::CoATalentEntries.end(), [player, activeSpec, spellId, root](auto const& entry)
-          {
-            if (entry.ClassId != player->getClass() || (activeSpec && entry.SpecId && entry.SpecId != activeSpec) ||
-                entry.RequiredLevel > player->GetLevel() || (!entry.AECost && !entry.TECost))
-              return false;
-            return std::any_of(entry.SpellIds.begin(), entry.SpellIds.end(),
-                [spellId, root](uint32 id) { return id && (id == spellId || id == root); });
-          });
-    };
-    auto currentGrantAllows = [player, activeSpec, &selectedTalentOwns, &racialSpells](uint32 spellId)
+      if ((activeSpec && entry->SpecId && entry->SpecId != activeSpec) ||
+          entry->RequiredLevel > player->GetLevel())
+        continue;
+      for (uint32 id : entry->SpellIds)
+        if (id)
+          ownedTalentSpells.insert(id);
+    }
+
+    auto currentGrantAllows = [player, activeSpec, cls, &racialSpells, &allowedBaselineSpells,
+                               &allowedClassSpells, &ownedTalentSpells](uint32 spellId)
     {
       if (!CanGrantAscensionRacialSpell(player, spellId))
         return false;
-      bool const observed = std::any_of(AscensionLiveBaseline::Spells.begin(), AscensionLiveBaseline::Spells.end(),
-          [player, spellId](auto const& entry)
-          { return entry.ClassId == player->getClass() && entry.SpellId == spellId && (!entry.RaceId || entry.RaceId == player->getRace()); });
-      bool const proficiency = std::any_of(AscensionLiveBaseline::Proficiencies.begin(), AscensionLiveBaseline::Proficiencies.end(),
-          [player, spellId](auto const& entry) { return entry.ClassId == player->getClass() && entry.SpellId == spellId; });
-      bool const unresolved = std::any_of(AscensionCompatData::UnresolvedTrainerSpells.begin(), AscensionCompatData::UnresolvedTrainerSpells.end(),
-          [player, spellId](auto const& entry) { return entry.ClassId == player->getClass() && entry.SpellId == spellId; });
-      bool const automatic = player->GetLevel() > 1 && std::any_of(AscensionCompatData::CoATalentEntries.begin(),
-          AscensionCompatData::CoATalentEntries.end(), [player, activeSpec, spellId](auto const& entry)
-          {
-            return CanGrantAutomaticEntry(player, entry, activeSpec) &&
-                   std::find(entry.SpellIds.begin(), entry.SpellIds.end(), spellId) != entry.SpellIds.end();
-          });
-      bool const taughtByKnownSpell = std::any_of(SpellsTaughtByKnownSpells.begin(), SpellsTaughtByKnownSpells.end(),
+      if (std::binary_search(racialSpells.begin(), racialSpells.end(), spellId) ||
+          allowedBaselineSpells.contains(spellId) ||
+          cls->baselineProficiencies.contains(spellId) ||
+          cls->unresolvedTrainerSpells.contains(spellId) ||
+          allowedClassSpells.contains(spellId))
+        return true;
+
+      uint32 const root = sSpellMgr->GetFirstSpellInChain(spellId);
+      if (ownedTalentSpells.contains(spellId) || ownedTalentSpells.contains(root))
+        return true;
+
+      bool const taughtByKnownSpell = std::any_of(SpellsTaughtByKnownSpells.begin(),
+          SpellsTaughtByKnownSpells.end(),
           [player, spellId](SpellTaughtBySpell const& taught)
-          { return taught.SpellId == spellId && player->HasSpell(taught.TeacherSpellId); });
-      return std::binary_search(racialSpells.begin(), racialSpells.end(), spellId) ||
-          observed || proficiency || unresolved || automatic || taughtByKnownSpell || selectedTalentOwns(spellId) ||
-          std::any_of(AscensionCompatData::ClassSpells.begin(),
-          AscensionCompatData::ClassSpells.end(), [player, spellId](auto const& entry)
           {
-            return entry.ClassId == player->getClass() && entry.SpellId == spellId &&
-                   entry.RequiredLevel <= player->GetLevel();
+            return taught.SpellId == spellId && player->HasSpell(taught.TeacherSpellId);
+          });
+      if (taughtByKnownSpell)
+        return true;
+
+      return player->GetLevel() > 1 && std::any_of(cls->automaticTalents.begin(),
+          cls->automaticTalents.end(),
+          [player, activeSpec, spellId](AscensionCompatData::CoATalentEntry const* entry)
+          {
+            return CanGrantAutomaticEntry(player, *entry, activeSpec) &&
+                   std::find(entry->SpellIds.begin(), entry->SpellIds.end(), spellId) !=
+                       entry->SpellIds.end();
           });
     };
+
     uint32 removed = 0;
     auto reconcile = [player, &currentGrantAllows, &removed](auto const& entries)
     {
-      for (auto const& entry : entries)
-        if (entry.ClassId == player->getClass() && player->HasSpell(entry.SpellId) &&
-            !currentGrantAllows(entry.SpellId))
+      for (auto const* entry : entries)
+        if (player->HasSpell(entry->SpellId) && !currentGrantAllows(entry->SpellId))
         {
-          player->removeSpell(entry.SpellId, SPEC_MASK_ALL, false);
+          player->removeSpell(entry->SpellId, SPEC_MASK_ALL, false);
           ++removed;
         }
     };
-    reconcile(AscensionCompatData::LegacyGeneratedClassSpells);
-    reconcile(AscensionCompatData::ClassSpells);
+    reconcile(cls->legacyClassSpells);
+    reconcile(cls->classSpells);
+    if (player->HasSpell(ResilientConstitution::LegacyAura))
+    {
+      player->removeSpell(ResilientConstitution::LegacyAura, SPEC_MASK_ALL, false);
+      player->RemoveAurasDueToSpell(ResilientConstitution::LegacyAura);
+      ++removed;
+    }
     if (player->getClass() == CLASS_DEMON_HUNTER)
       for (FelswornRiftGrant const& rift : FelswornHordeCapitalRifts)
         if (rift.RequiredLevel > player->GetLevel() && player->HasSpell(rift.SpellId))
@@ -992,38 +1154,36 @@ public:
                                AscensionCompatConfig::AUTO_PROGRESSION) ||
         botCannotBuyBooksOfAscension;
     for (uint32 spellId : racialSpells)
-        if (!player->HasSpell(spellId) && sSpellMgr->GetSpellInfo(spellId))
-        {
-            player->learnSpell(spellId, false);
-            ++learned;
-        }
-    for (auto const& entry : AscensionLiveBaseline::Spells)
-      if (entry.ClassId == player->getClass() &&
-          (!entry.RaceId || entry.RaceId == player->getRace()) &&
-          CanGrantAscensionRacialSpell(player, entry.SpellId) &&
-          !player->HasSpell(entry.SpellId) && sSpellMgr->GetSpellInfo(entry.SpellId))
+      if (!player->HasSpell(spellId) && sSpellMgr->GetSpellInfo(spellId))
       {
-        player->learnSpell(entry.SpellId, false);
+        player->learnSpell(spellId, false);
         ++learned;
       }
-    for (AscensionCompatData::ClassSpell const &progressionSpell :
-         AscensionCompatData::ClassSpells) {
+    for (AscensionLiveBaseline::Spell const* entry : cls->baselineSpells)
+      if ((!entry->RaceId || entry->RaceId == player->getRace()) &&
+          CanGrantAscensionRacialSpell(player, entry->SpellId) &&
+          !player->HasSpell(entry->SpellId) && sSpellMgr->GetSpellInfo(entry->SpellId))
+      {
+        player->learnSpell(entry->SpellId, false);
+        ++learned;
+      }
+    for (AscensionCompatData::ClassSpell const* progressionSpell : cls->classSpells)
+    {
       if (!automaticProgression ||
-          progressionSpell.ClassId != player->getClass() ||
-          progressionSpell.RequiredLevel > player->GetLevel() ||
-          !CanGrantAscensionRacialSpell(player, progressionSpell.SpellId) ||
-          player->HasSpell(progressionSpell.SpellId))
+          progressionSpell->RequiredLevel > player->GetLevel() ||
+          !CanGrantAscensionRacialSpell(player, progressionSpell->SpellId) ||
+          player->HasSpell(progressionSpell->SpellId))
         continue;
 
-      if (!sSpellMgr->GetSpellInfo(progressionSpell.SpellId))
+      if (!sSpellMgr->GetSpellInfo(progressionSpell->SpellId))
       {
         LOG_ERROR("coa",
                   "Cannot teach missing Ascension class spell {} to {}",
-                  progressionSpell.SpellId, player->GetName());
+                  progressionSpell->SpellId, player->GetName());
         continue;
       }
 
-      player->learnSpell(progressionSpell.SpellId, false);
+      player->learnSpell(progressionSpell->SpellId, false);
       ++learned;
     }
     if (player->getClass() == CLASS_DEMON_HUNTER)
@@ -1037,27 +1197,37 @@ public:
         }
 
     ReconcileRunemasterFists(player, activeSpec);
-    learned += SynchronizeAutomaticTalents(player, GetActiveSpecialization(player));
-    for (AscensionProgression::Rank const& rank : AscensionProgression::Ranks)
+    if (ActiveBatch* active = ActiveBatchFor(player))
+      active->fistsDirty = false;
+    learned += SynchronizeAutomaticTalents(player, activeSpec);
+    for (AscensionProgression::Rank const* rank : cls->progressionRanks)
     {
-        if (!automaticProgression || rank.ClassId != player->getClass() ||
-            rank.RequiredLevel > player->GetLevel() ||
-            !player->HasSpell(rank.FirstSpellId) || player->HasSpell(rank.SpellId) ||
-            (rank.FirstSpellId == 800792 && player->HasAura(520937)))
-            continue;
+      if (!automaticProgression ||
+          rank->RequiredLevel > player->GetLevel() ||
+          !player->HasSpell(rank->FirstSpellId) || player->HasSpell(rank->SpellId) ||
+          (rank->FirstSpellId == 800792 && player->HasAura(520937)))
+        continue;
 
-        if (sSpellMgr->GetSpellInfo(rank.SpellId))
-        {
-            player->learnSpell(rank.SpellId, false);
-            ++learned;
-        }
+      if (sSpellMgr->GetSpellInfo(rank->SpellId))
+      {
+        player->learnSpell(rank->SpellId, false);
+        ++learned;
+      }
     }
 
     learned += RestorePurchasedRanks(player);
     learned += SynchronizeTaughtAbilities(player);
+    if (ActiveBatch* active = ActiveBatchFor(player))
+      active->taughtDirty = false;
     SynchronizeTalentReplacements(player);
+    if (ActiveBatch* active = ActiveBatchFor(player))
+      active->replacementsDirty = false;
     RemoveAscensionPrimalistWeapons(player);
-    SynchronizeAscensionRunemasterEchoes(player, GetActiveSpecialization(player));
+    if (ActiveBatch* active = ActiveBatchFor(player))
+      active->primalistDirty = false;
+    SynchronizeAscensionRunemasterEchoes(player, activeSpec);
+    if (ActiveBatch* active = ActiveBatchFor(player))
+      active->echoesDirty = false;
 
     if (learned)
     {
@@ -1069,14 +1239,13 @@ public:
                uint32(player->GetLevel()));
     }
 
+    batch.Flush();
     return learned;
   }
 
     bool AffectsTaughtAbilities(uint32 spellId) const
     {
-        return std::any_of(AscensionCompatData::TaughtAbilities.begin(),
-            AscensionCompatData::TaughtAbilities.end(),
-            [spellId](auto const& entry) { return entry.ParentSpellId == spellId; });
+        return GetProgressionTables().taughtParentSpells.contains(spellId);
     }
 
     uint32 SynchronizeTaughtAbilities(Player* player, bool beforeMap = false)
@@ -1084,27 +1253,28 @@ public:
         if (!IsAscensionCustomClass(player))
             return 0;
 
+        ClassProgressionIndex const* cls = ClassIndex(player->getClass());
+        if (!cls)
+            return 0;
+
         uint32 const specializationId = GetActiveSpecialization(player);
         uint32 learned = 0;
-        for (auto const& entry : AscensionCompatData::TaughtAbilities)
+        for (AscensionCompatData::TaughtAbility const* entry : cls->taughtAbilities)
         {
-            if (entry.ClassId != player->getClass())
-                continue;
-
-            bool const allowed = specializationId == entry.SpecId &&
-                player->GetLevel() >= entry.RequiredLevel && player->HasSpell(entry.ParentSpellId);
+            bool const allowed = specializationId == entry->SpecId &&
+                player->GetLevel() >= entry->RequiredLevel && player->HasSpell(entry->ParentSpellId);
             if (!allowed)
             {
-                player->removeSpell(entry.SpellId, SPEC_MASK_ALL, true);
+                player->removeSpell(entry->SpellId, SPEC_MASK_ALL, true);
                 continue;
             }
 
             auto const& spells = player->GetSpellMap();
-            if (spells.find(entry.SpellId) != spells.end() || !sSpellMgr->GetSpellInfo(entry.SpellId))
+            if (spells.find(entry->SpellId) != spells.end() || !sSpellMgr->GetSpellInfo(entry->SpellId))
                 continue;
 
-            player->learnSpell(entry.SpellId, true);
-            if (player->HasSpell(entry.SpellId))
+            player->learnSpell(entry->SpellId, true);
+            if (player->HasSpell(entry->SpellId))
                 ++learned;
         }
         if (!beforeMap && player->getClass() == CLASS_SON_OF_ARUGAL)
@@ -1122,12 +1292,14 @@ public:
 
     bool AffectsTalentReplacements(uint32 spellId) const
     {
-        uint32 const root = sSpellMgr->GetFirstSpellInChain(spellId);
-        return std::any_of(AscensionCompatData::TalentReplacements.begin(),
-            AscensionCompatData::TalentReplacements.end(), [spellId, root](auto const& entry)
-            {
-                return entry.ParentSpellId == spellId || entry.OriginalSpellId == root;
-            });
+        ProgressionTables const& tables = GetProgressionTables();
+        return tables.replacementParentSpells.contains(spellId) ||
+            tables.replacementOriginalRoots.contains(sSpellMgr->GetFirstSpellInChain(spellId));
+    }
+
+    bool IsReplacementOriginalSpell(uint32 spellId) const
+    {
+        return GetProgressionTables().replacementOriginalRoots.contains(sSpellMgr->GetFirstSpellInChain(spellId));
     }
 
     uint32 SynchronizeTalentReplacements(Player* player)
@@ -1135,21 +1307,22 @@ public:
         if (!IsAscensionCustomClass(player))
             return 0;
 
+        ClassProgressionIndex const* cls = ClassIndex(player->getClass());
+        if (!cls)
+            return 0;
+
         uint32 const specializationId = GetActiveSpecialization(player);
         std::set<uint32> candidates;
         std::map<uint32, uint32> replacements;
-        for (auto const& entry : AscensionCompatData::TalentReplacements)
+        for (AscensionCompatData::TalentReplacement const* entry : cls->talentReplacements)
         {
-            if (entry.ClassId != player->getClass())
-                continue;
-
             std::vector<uint32> reachedRanks;
-            Aura const* aura = entry.RequiresAura ? player->GetAura(entry.ParentSpellId, player->GetGUID()) : nullptr;
-            bool const parentOwned = entry.RequiresAura ?
-                aura && !aura->IsRemoved() && aura->GetStackAmount() >= entry.MinAuraStacks :
-                player->HasSpell(entry.ParentSpellId);
-            bool const allowed = (!entry.SpecId || specializationId == entry.SpecId) && parentOwned;
-            for (auto const& rank : entry.Ranks)
+            Aura const* aura = entry->RequiresAura ? player->GetAura(entry->ParentSpellId, player->GetGUID()) : nullptr;
+            bool const parentOwned = entry->RequiresAura ?
+                aura && !aura->IsRemoved() && aura->GetStackAmount() >= entry->MinAuraStacks :
+                player->HasSpell(entry->ParentSpellId);
+            bool const allowed = (!entry->SpecId || specializationId == entry->SpecId) && parentOwned;
+            for (auto const& rank : entry->Ranks)
             {
                 if (!rank.SpellId)
                     continue;
@@ -1161,7 +1334,7 @@ public:
             std::vector<uint32> activeOriginals;
             for (auto const& [id, spell] : player->GetSpellMap())
             {
-                if (sSpellMgr->GetFirstSpellInChain(id) != entry.OriginalSpellId)
+                if (sSpellMgr->GetFirstSpellInChain(id) != entry->OriginalSpellId)
                     continue;
                 replacements.try_emplace(id, 0);
                 if (!reachedRanks.empty() && player->HasActiveSpell(id))
@@ -1241,25 +1414,16 @@ public:
     }
 
   bool AffectsProficiencies(uint32 spellId) const {
-    bool const isProficiency = std::any_of(
-        AscensionCompatData::ProficiencyDefinitions.begin(),
-        AscensionCompatData::ProficiencyDefinitions.end(),
-        [spellId](AscensionCompatData::ProficiencyDefinition const &entry) {
-          return entry.SpellId == spellId;
-        });
-    if (isProficiency)
-      return true;
-
-    return std::any_of(
-        AscensionCompatData::TalentProficiencies.begin(),
-        AscensionCompatData::TalentProficiencies.end(),
-        [spellId](AscensionCompatData::TalentProficiency const &entry) {
-          return entry.TalentSpellId == spellId;
-        });
+    ProgressionTables const& tables = GetProgressionTables();
+    return tables.proficiencySpells.contains(spellId) || tables.talentProficiencySpells.contains(spellId);
   }
 
   void SynchronizeProficiencies(Player *player) {
     if (!IsAscensionCustomClass(player))
+      return;
+
+    ClassProgressionIndex const* cls = ClassIndex(player->getClass());
+    if (!cls)
       return;
 
     uint32 const guid = player->GetGUID().GetCounter();
@@ -1269,24 +1433,19 @@ public:
         return;
     }
 
-    auto isAllowed = [player](uint32 proficiencySpellId) {
-      bool const isObserved = std::any_of(
-          AscensionLiveBaseline::Proficiencies.begin(), AscensionLiveBaseline::Proficiencies.end(),
-          [player, proficiencySpellId](AscensionLiveBaseline::Proficiency const& entry)
-          {
-              return entry.ClassId == player->getClass() && entry.SpellId == proficiencySpellId;
-          });
-      if (isObserved)
+    auto isAllowed = [player, cls](uint32 proficiencySpellId)
+    {
+      if (cls->baselineProficiencies.contains(proficiencySpellId))
         return true;
 
-      return std::any_of(
-          AscensionCompatData::TalentProficiencies.begin(),
-          AscensionCompatData::TalentProficiencies.end(),
-          [player, proficiencySpellId](
-              AscensionCompatData::TalentProficiency const &entry) {
-            return entry.ClassId == player->getClass() &&
-                   entry.ProficiencySpellId == proficiencySpellId &&
-                   player->HasSpell(entry.TalentSpellId);
+      auto const itr = cls->talentProficienciesByProficiency.find(proficiencySpellId);
+      if (itr == cls->talentProficienciesByProficiency.end())
+        return false;
+
+      return std::any_of(itr->second.begin(), itr->second.end(),
+          [player](uint32 talentSpellId)
+          {
+            return player->HasSpell(talentSpellId);
           });
     };
 
@@ -1712,31 +1871,9 @@ public:
     return classTree ? "CA_LEARN_NOT_ENOUGH_INVESTED_AE" : "CA_LEARN_NOT_ENOUGH_INVESTED_TE";
   }
 
-    static std::set<uint32> const& SharedPaidEntries()
+    static std::unordered_set<uint32> const& SharedPaidEntries()
     {
-        static std::set<uint32> const shared = []
-        {
-            std::map<std::pair<uint8, uint32>, uint32> owners;
-            std::set<uint32> entries;
-            for (auto const& entry : AscensionCompatData::CoATalentEntries)
-            {
-                if (!entry.AECost && !entry.TECost)
-                    continue;
-                for (uint32 spellId : entry.SpellIds)
-                {
-                    if (!spellId)
-                        continue;
-                    auto const [itr, inserted] = owners.try_emplace({entry.ClassId, spellId}, entry.EntryId);
-                    if (!inserted && itr->second != entry.EntryId)
-                    {
-                        entries.insert(itr->second);
-                        entries.insert(entry.EntryId);
-                    }
-                }
-            }
-            return entries;
-        }();
-        return shared;
+        return GetProgressionTables().sharedPaidEntries;
     }
 
     static bool SelectedSlot(Player const* player, AscensionCoATalentState::SpecializationSlot& slot)
@@ -1755,7 +1892,7 @@ public:
     static uint32 KnownRank(Player const* player, AscensionCompatData::CoATalentEntry const& entry)
     {
         uint32 const learned = AscensionCoATalentState::KnownRank(entry, SpellbookOf(player));
-        if (!learned || !SharedPaidEntries().count(entry.EntryId))
+        if (!learned || !SharedPaidEntries().contains(entry.EntryId))
             return learned;
         AscensionCoATalentState::SpecializationSlot slot;
         if (!SelectedSlot(player, slot))
@@ -1769,7 +1906,7 @@ public:
 
     static void SelectSharedEntryRank(Player* player, AscensionCompatData::CoATalentEntry const& entry, uint32 rank)
     {
-        if (!SharedPaidEntries().count(entry.EntryId))
+        if (!SharedPaidEntries().contains(entry.EntryId))
             return;
         auto slot = LiveSlot(player, Instance().GetActiveSpecialization(player));
         std::erase_if(slot.Entries, [&entry](auto const& known) { return known.EntryId == entry.EntryId; });
@@ -1781,7 +1918,7 @@ public:
     static bool SharedSpellStillSelected(Player const* player, AscensionCompatData::CoATalentEntry const& entry,
         uint32 spellId)
     {
-        if (!SharedPaidEntries().count(entry.EntryId))
+        if (!SharedPaidEntries().contains(entry.EntryId))
             return false;
         for (uint32 otherId : SharedPaidEntries())
         {
@@ -1803,10 +1940,12 @@ public:
     if (AscensionFreepick::HasFreepickBuild(player))
       return AscensionFreepick::KnownEntries(player);
     std::vector<AscensionCoATalentState::KnownEntry> known;
-    for (auto const& entry : AscensionCompatData::CoATalentEntries)
-        if (entry.ClassId == player->getClass())
-            if (uint32 const rank = KnownRank(player, entry))
-                known.push_back({entry.EntryId, rank});
+    ClassProgressionIndex const* cls = ClassIndex(player->getClass());
+    if (!cls)
+      return known;
+    for (AscensionCompatData::CoATalentEntry const* entry : cls->allTalents)
+      if (uint32 const rank = KnownRank(player, *entry))
+        known.push_back({entry->EntryId, rank});
     return known;
   }
 
@@ -1930,7 +2069,7 @@ public:
   }
 
   bool SetTalentRank(Player* player, AscensionCompatData::CoATalentEntry const& entry, uint32 rank,
-                     std::string& error, bool checkBudget = true)
+                     std::string& error, bool checkBudget = true, bool inBatch = false)
   {
     uint32 const entryId = entry.EntryId;
     if (entry.ClassId != player->getClass())
@@ -1977,7 +2116,8 @@ public:
     if (automaticallyGranted)
     {
       bool const grantable = rank == 0 || CanGrantAutomaticEntry(player, entry, activeSpecialization);
-      SynchronizeProgression(player);
+      if (!inBatch)
+        SynchronizeProgression(player);
       if (!grantable)
       {
         error = Acore::StringFormat("Progression entry {} requires its prerequisite ability.", entryId);
@@ -2034,15 +2174,17 @@ public:
       }
     }
 
-    StorePurchasedRanks(player);
+    if (!inBatch)
+      StorePurchasedRanks(player);
     if (rank > 0 && freeChoiceGroup)
     {
-      for (auto const& other : AscensionCompatData::CoATalentEntries)
-        if (other.ClassId == player->getClass() && other.SpecId == entry.SpecId && other.EntryId != entryId &&
-            GetSelectableFreeGroup(other.EntryId) == freeChoiceGroup)
-          for (uint32 spellId : other.SpellIds)
-            if (spellId && player->HasSpell(spellId))
-              player->removeSpell(spellId, SPEC_MASK_ALL, false);
+      if (ClassProgressionIndex const* cls = ClassIndex(player->getClass()))
+        for (AscensionCompatData::CoATalentEntry const* other : cls->selectableFreeTalents)
+          if (other->SpecId == entry.SpecId && other->EntryId != entryId &&
+              GetSelectableFreeGroup(other->EntryId) == freeChoiceGroup)
+            for (uint32 spellId : other->SpellIds)
+              if (spellId && player->HasSpell(spellId))
+                player->removeSpell(spellId, SPEC_MASK_ALL, false);
     }
 
     SelectSharedEntryRank(player, entry, rank);
@@ -2056,20 +2198,25 @@ public:
       if (player->HasSpell(spellId) && !SharedSpellStillSelected(player, entry, spellId))
         player->removeSpell(spellId, SPEC_MASK_ALL, false);
 
-    SynchronizeProgression(player);
+    if (!inBatch)
+      SynchronizeProgression(player);
 
-    LOG_INFO("coa", "Set local CoA talent entry {} to rank {} for {} (class {})", entryId, rank,
-             player->GetName(), uint32(player->getClass()));
+    if (inBatch)
+      LOG_DEBUG("coa", "Set local CoA talent entry {} to rank {} for {} (class {})", entryId, rank,
+                player->GetName(), uint32(player->getClass()));
+    else
+      LOG_INFO("coa", "Set local CoA talent entry {} to rank {} for {} (class {})", entryId, rank,
+               player->GetName(), uint32(player->getClass()));
     return true;
   }
 
   char const* PurgeTalents(Player* player)
   {
-    bool const anyPaid = std::any_of(AscensionCompatData::CoATalentEntries.begin(),
-        AscensionCompatData::CoATalentEntries.end(), [player](AscensionCompatData::CoATalentEntry const& entry)
+    ClassProgressionIndex const* cls = ClassIndex(player->getClass());
+    bool const anyPaid = cls && std::any_of(cls->paidTalents.begin(), cls->paidTalents.end(),
+        [player](AscensionCompatData::CoATalentEntry const* entry)
         {
-          return entry.ClassId == player->getClass() && (entry.AECost || entry.TECost) &&
-                 KnownRank(player, entry);
+          return KnownRank(player, *entry);
         });
     if (!anyPaid)
       return "CA_PURGE_TALENTS_NO_KNOWN_TALENTS";
@@ -2092,21 +2239,22 @@ public:
 
   uint32 ResetPaidTalents(Player* player)
   {
+    ClassProgressionIndex const* cls = ClassIndex(player->getClass());
+    if (!cls)
+      return 0;
+
     StorePurchasedRanks(player);
+    ProgressionBatchScope batch(*this, player, true);
     uint32 removed = 0;
-    for (AscensionCompatData::CoATalentEntry const& entry : AscensionCompatData::CoATalentEntries)
-    {
-      if (entry.ClassId != player->getClass() || (!entry.AECost && !entry.TECost))
-        continue;
-      for (uint32 spellId : entry.SpellIds)
+    for (AscensionCompatData::CoATalentEntry const* entry : cls->paidTalents)
+      for (uint32 spellId : entry->SpellIds)
         if (spellId && player->HasSpell(spellId))
         {
           player->removeSpell(spellId, SPEC_MASK_ALL, false);
           ++removed;
         }
-    }
 
-    SynchronizeProgression(player);
+    batch.Flush();
     LOG_INFO("coa", "Reset {} paid CoA talent rank(s) for {} (class {})", removed,
              player->GetName(), uint32(player->getClass()));
     return removed;
@@ -2127,15 +2275,18 @@ public:
 
   static uint32 PersistentRank(Player const* player, AscensionCompatData::CoATalentEntry const& entry)
   {
+    ClassProgressionIndex const* cls = ClassIndex(player->getClass());
+    if (!cls)
+      return 0;
+
     uint32 rank = 0;
     for (uint32 index = 0; index < entry.SpellCount; ++index)
     {
       uint32 const spellId = entry.SpellIds[index];
-      bool const granted = spellId && std::any_of(AscensionCompatData::ClassSpells.begin(),
-          AscensionCompatData::ClassSpells.end(), [player, spellId](AscensionCompatData::ClassSpell const& spell)
+      bool const granted = spellId && std::any_of(cls->classSpells.begin(), cls->classSpells.end(),
+          [player, spellId](AscensionCompatData::ClassSpell const* spell)
           {
-            return spell.ClassId == player->getClass() && spell.SpellId == spellId &&
-                   spell.RequiredLevel <= player->GetLevel();
+            return spell->SpellId == spellId && spell->RequiredLevel <= player->GetLevel();
           });
       if (granted)
         rank = index + 1;
@@ -2150,6 +2301,14 @@ public:
     if (uploaded.Mixed)
     {
       refusal = { "CA_UPDATE_ENTRIES_BAD_ENTRY", "", 0, 0, "The uploaded build mixes specializations." };
+      return false;
+    }
+
+    ClassProgressionIndex const* cls = ClassIndex(player->getClass());
+    if (!cls)
+    {
+      refusal = { "CA_UPDATE_ENTRIES_BAD_ENTRY", "CA_LEARN_WRONG_CLASS", 0, 0,
+                  "Custom class data is not available." };
       return false;
     }
 
@@ -2217,15 +2376,14 @@ public:
     }
 
     std::vector<AscensionCoATalentState::KnownEntry> priced;
-    for (AscensionCompatData::CoATalentEntry const& entry : AscensionCompatData::CoATalentEntries)
+    for (AscensionCompatData::CoATalentEntry const* entry : cls->paidTalents)
     {
-      if (entry.ClassId != player->getClass() || (!entry.AECost && !entry.TECost) ||
-          (entry.SpecId && entry.SpecId != targetSpec))
+      if (entry->SpecId && entry->SpecId != targetSpec)
         continue;
-      auto itr = wanted.find(entry.EntryId);
-      uint32 const rank = std::max(itr == wanted.end() ? 0 : itr->second, PersistentRank(player, entry));
+      auto itr = wanted.find(entry->EntryId);
+      uint32 const rank = std::max(itr == wanted.end() ? 0 : itr->second, PersistentRank(player, *entry));
       if (rank)
-        priced.push_back({ entry.EntryId, rank });
+        priced.push_back({ entry->EntryId, rank });
     }
 
     AscensionCoATalentState::SpecializationSlot proposed;
@@ -2253,11 +2411,10 @@ public:
         return false;
     }
     std::vector<AscensionCoATalentState::KnownEntry> current;
-    for (AscensionCompatData::CoATalentEntry const& entry : AscensionCompatData::CoATalentEntries)
-      if (entry.ClassId == player->getClass() && (entry.AECost || entry.TECost) &&
-          (!entry.SpecId || entry.SpecId == activeSpecialization))
-        if (uint32 const rank = KnownRank(player, entry))
-          current.push_back({ entry.EntryId, rank });
+    for (AscensionCompatData::CoATalentEntry const* entry : cls->paidTalents)
+      if (!entry->SpecId || entry->SpecId == activeSpecialization)
+        if (uint32 const rank = KnownRank(player, *entry))
+          current.push_back({ entry->EntryId, rank });
     for (AscensionCoATalentState::KnownEntry const& item : priced)
     {
         AscensionCompatData::CoATalentEntry const* entry = FindTalentEntry(item.EntryId);
@@ -2343,29 +2500,86 @@ public:
       }
     }
 
-    if (std::string reason; switching && !SwitchSpecialization(player, targetSpec, &reason, false, !callerPlacesBar))
+    std::unordered_set<uint32> keepSpells;
+    if (switching && activeSpecialization)
     {
+      for (AscensionCompatData::CoATalentEntry const* entry : cls->allTalents)
+      {
+        if (entry->SpecId != 0 ||
+            (!entry->AECost && !entry->TECost && !GetSelectableFreeGroup(entry->EntryId)) ||
+            SharedPaidEntries().contains(entry->EntryId))
+          continue;
+        auto const itr = wanted.find(entry->EntryId);
+        uint32 const wantedRank = itr == wanted.end() ? 0 : itr->second;
+        if (!wantedRank || wantedRank != KnownRank(player, *entry))
+          continue;
+        uint32 const keepSpell = entry->SpellIds[wantedRank - 1];
+        auto const ownerItr = cls->spellOwnerCount.find(keepSpell);
+        if (!keepSpell || ownerItr == cls->spellOwnerCount.end() || ownerItr->second != 1 ||
+            !player->HasSpell(keepSpell))
+          continue;
+        bool otherKnown = false;
+        for (uint32 id : entry->SpellIds)
+          if (id && id != keepSpell && player->HasSpell(id))
+          {
+            otherKnown = true;
+            break;
+          }
+        if (!otherKnown)
+          keepSpells.insert(keepSpell);
+      }
+    }
+
+    bool const activeSpecMissing = !activeSpecialization;
+    DeferredSwitchCompletion deferredCompletion;
+    ProgressionBatchScope batch(*this, player, true);
+    if (std::string reason;
+        switching && !SwitchSpecialization(player, targetSpec, &reason, false, !callerPlacesBar,
+                                           keepSpells.empty() ? nullptr : &keepSpells, &deferredCompletion))
+    {
+      batch.CancelProgressionSync();
       refusal = SpecializationSwitchRefused(targetSpec, std::move(reason));
       return false;
     }
 
-    std::vector<std::pair<AscensionCompatData::CoATalentEntry const*, uint32>> changes;
-    for (AscensionCompatData::CoATalentEntry const& entry : AscensionCompatData::CoATalentEntries)
+    auto finishBatch = [&](bool restoreButtons)
     {
-      if (entry.ClassId != player->getClass() ||
-          (!entry.AECost && !entry.TECost && !GetSelectableFreeGroup(entry.EntryId)))
+      uint32 const granted = batch.Flush();
+      if (deferredCompletion.hasFirstActivationLog)
+        LOG_INFO("coa",
+                 "Synchronized {} (class {}) with local specialization {}, restored {} stored rank(s) and "
+                 "granted {} missing automatic spells",
+                 player->GetName(), uint32(player->getClass()), targetSpec, deferredCompletion.restored, granted);
+      if (deferredCompletion.hasBarSpells)
+        AscensionRemovedSpellActionBars::Reconcile(player, deferredCompletion.barSpellsBefore);
+      if (restoreButtons)
+        RestoreBarButtons(player, targetSpec, activeSpecialization);
+      else if (deferredCompletion.sendInitialActionButtons)
+        player->SendInitialActionButtons();
+      if (deferredCompletion.hasSwitchNotice)
+        SendSwitchSummary(player, targetSpec, deferredCompletion.previousSpecialization, deferredCompletion.removed,
+                          deferredCompletion.restored, granted);
+    };
+
+    std::vector<std::pair<AscensionCompatData::CoATalentEntry const*, uint32>> changes;
+    for (AscensionCompatData::CoATalentEntry const* entry : cls->allTalents)
+    {
+      if (!entry->AECost && !entry->TECost && !GetSelectableFreeGroup(entry->EntryId))
         continue;
-      auto itr = wanted.find(entry.EntryId);
+      auto itr = wanted.find(entry->EntryId);
       uint32 const rank = itr == wanted.end() ? 0 : itr->second;
-      if (rank != KnownRank(player, entry))
-        changes.emplace_back(&entry, rank);
+      if (rank != KnownRank(player, *entry))
+        changes.emplace_back(entry, rank);
     }
-    if (changes.empty())
-      SynchronizeProgression(player);
+    if (!changes.empty() && (!switching || activeSpecMissing))
+      StorePurchasedRanks(player);
     std::stable_sort(changes.begin(), changes.end(),
-                     [](auto const& left, auto const& right) { return (left.second == 0) > (right.second == 0); });
+                     [](auto const& left, auto const& right)
+                     {
+                       return (left.second == 0) > (right.second == 0);
+                     });
     for (auto const& [entry, rank] : changes)
-      if (!SetTalentRank(player, *entry, rank, refusal.Detail, false))
+      if (!SetTalentRank(player, *entry, rank, refusal.Detail, false, true))
       {
         LOG_ERROR("coa",
                   "Known-entries upload for {} failed after validation at entry {} rank {}: {}", player->GetName(),
@@ -2373,12 +2587,10 @@ public:
         refusal.Result = "CA_UPDATE_ENTRIES_UNKNOWN";
         refusal.Entry = entry->EntryId;
         refusal.Rank = rank;
-        if (switching && !callerPlacesBar)
-          RestoreBarButtons(player, targetSpec, activeSpecialization);
+        finishBatch(switching && !callerPlacesBar);
         return false;
       }
-    if (switching && !callerPlacesBar)
-      RestoreBarButtons(player, targetSpec, activeSpecialization);
+    finishBatch(switching && !callerPlacesBar);
 
     if (payment.Marks)
       player->DestroyItemCount(AscensionCoATalentState::MARK_OF_ASCENSION_ITEM, payment.Marks, true);
@@ -2516,13 +2728,16 @@ public:
   static std::vector<uint32> LivePicks(Player const* player, uint32 specializationId)
   {
     std::vector<uint32> picks;
-    for (AscensionCompatData::CoATalentEntry const& entry : AscensionCompatData::CoATalentEntries)
+    ClassProgressionIndex const* cls = ClassIndex(player->getClass());
+    if (!cls)
+      return picks;
+    for (AscensionCompatData::CoATalentEntry const* entry : cls->allTalents)
     {
-      if (entry.ClassId != player->getClass() || entry.SpecId != specializationId ||
-          (!entry.AECost && !entry.TECost && !GetSelectableFreeGroup(entry.EntryId)))
+      if (entry->SpecId != specializationId ||
+          (!entry->AECost && !entry->TECost && !GetSelectableFreeGroup(entry->EntryId)))
         continue;
-      if (uint32 const rank = KnownRank(player, entry))
-        picks.push_back(entry.EntryId * 10 + rank);
+      if (uint32 const rank = KnownRank(player, *entry))
+        picks.push_back(entry->EntryId * 10 + rank);
     }
     return picks;
   }
@@ -2641,30 +2856,25 @@ public:
     return ranks;
   }
 
-  static std::unordered_set<uint32> ClassEntrySpells(Player const* player)
+  static std::unordered_set<uint32> const& ClassEntrySpells(Player const* player)
   {
-    std::unordered_set<uint32> spells;
-    for (AscensionCompatData::CoATalentEntry const& entry : AscensionCompatData::CoATalentEntries)
-      if (entry.ClassId == player->getClass())
-        for (uint32 spellId : entry.SpellIds)
-          if (spellId)
-            spells.insert(spellId);
-    return spells;
+    static std::unordered_set<uint32> const empty;
+    ClassProgressionIndex const* cls = ClassIndex(player->getClass());
+    return cls ? cls->entrySpells : empty;
   }
 
   static uint32 RankRequiredLevel(uint32 spellId, SpellInfo const* spellInfo)
   {
-    for (AscensionProgression::Rank const& rank : AscensionProgression::Ranks)
-      if (rank.SpellId == spellId)
-        return rank.RequiredLevel;
-    return spellInfo->BaseLevel;
+    ProgressionTables const& tables = GetProgressionTables();
+    auto const itr = tables.rankRequiredLevelBySpell.find(spellId);
+    return itr != tables.rankRequiredLevelBySpell.end() ? uint32(itr->second) : spellInfo->BaseLevel;
   }
 
   static void StorePurchasedRanks(Player* player)
   {
     std::set<uint32> ranks = StoredPurchasedRanks(player);
     std::size_t const stored = ranks.size();
-    std::unordered_set<uint32> const entrySpells = ClassEntrySpells(player);
+    std::unordered_set<uint32> const& entrySpells = ClassEntrySpells(player);
     for (uint32 entrySpell : entrySpells)
     {
       if (!player->HasSpell(entrySpell))
@@ -2732,32 +2942,55 @@ public:
       return threshold(left.first) < threshold(right.first);
     });
 
+    bool const nested = IsBatchActiveFor(player);
+    ProgressionBatchScope batch(*this, player, true);
+    if (!picks.empty() && !nested)
+      StorePurchasedRanks(player);
     uint32 restored = 0;
     for (auto const& [entry, rank] : picks)
     {
       std::string error;
-      if (SetTalentRank(player, *entry, rank, error))
+      if (SetTalentRank(player, *entry, rank, error, true, true))
         ++restored;
       else
         LOG_INFO("coa", "Stored talent entry {} rank {} not restored for {}: {}",
                  entry->EntryId, rank, player->GetName(), error);
     }
+    batch.Flush();
     return restored;
   }
 
+  static void SendSwitchSummary(Player* player, uint32 specializationId, uint32 previousSpecialization,
+                                uint32 removed, uint32 restored, uint32 granted)
+  {
+    ChatHandler(player->GetSession())
+        .PSendSysMessage(
+            "Activated specialization {}. Stored the build of specialization {}, removed {} old talent "
+            "spell(s), restored {} stored rank(s) and granted {} automatic ability/passive spell(s).",
+            specializationId, previousSpecialization, removed, restored, granted);
+    LOG_INFO("coa",
+             "Switched {} (class {}) to local specialization {}: removed {} CoA spells, restored {} "
+             "stored ranks and granted {} automatic spells",
+             player->GetName(), uint32(player->getClass()), specializationId, removed, restored, granted);
+  }
+
   bool SwitchSpecialization(Player* player, uint32 specializationId, std::string* refusal = nullptr,
-                            bool restoreStoredBuild = true, bool rememberBar = true)
+                            bool restoreStoredBuild = true, bool rememberBar = true,
+                            std::unordered_set<uint32> const* keepSpells = nullptr,
+                            DeferredSwitchCompletion* deferredCompletion = nullptr)
   {
     if (!IsAscensionCustomClass(player) || (!specializationId && restoreStoredBuild))
       return false;
 
+    ClassProgressionIndex const* cls = ClassIndex(player->getClass());
+    if (!cls)
+      return false;
+
     bool validSpecialization = std::any_of(
-        AscensionCompatData::CoATalentEntries.begin(),
-        AscensionCompatData::CoATalentEntries.end(),
-        [player, specializationId](
-            AscensionCompatData::CoATalentEntry const &entry) {
-          return entry.ClassId == player->getClass() &&
-                 entry.SpecId == specializationId;
+        cls->allTalents.begin(), cls->allTalents.end(),
+        [specializationId](AscensionCompatData::CoATalentEntry const* entry)
+        {
+          return entry->SpecId == specializationId;
         });
     if (!validSpecialization && (specializationId || restoreStoredBuild))
       return false;
@@ -2772,16 +3005,29 @@ public:
         return false;
       }
 
+    bool const nestedBatch = IsBatchActiveFor(player);
     if (!previousSpecialization || previousSpecialization == specializationId)
     {
+      if (!previousSpecialization && restoreStoredBuild)
+        StorePurchasedRanks(player);
       {
         std::lock_guard<std::mutex> lock(_stateLock);
         _activeSpecializations[player->GetGUID().GetCounter()] = specializationId;
       }
       player->UpdatePlayerSetting(ASCENSION_ACTIVE_SPEC_SETTING, 0, specializationId);
 
-      uint32 const restored = previousSpecialization || !restoreStoredBuild ? 0 : RestoreBuilds(player, specializationId);
-      uint32 granted = SynchronizeProgression(player);
+      ProgressionBatchScope batch(*this, player, true);
+      uint32 const restored = previousSpecialization || !restoreStoredBuild
+          ? 0
+          : RestoreBuilds(player, specializationId);
+      if (nestedBatch && deferredCompletion)
+      {
+        deferredCompletion->hasFirstActivationLog = true;
+        deferredCompletion->restored = restored;
+        return true;
+      }
+
+      uint32 const granted = batch.Flush();
       LOG_INFO("coa",
                "Synchronized {} (class {}) with local specialization {}, restored {} stored rank(s) and "
                "granted {} missing automatic spells",
@@ -2801,23 +3047,23 @@ public:
     std::set<uint32> barSpellsBefore;
     {
       std::unordered_set<uint32> talentSpells;
-      for (AscensionCompatData::CoATalentEntry const& entry : AscensionCompatData::CoATalentEntries)
-        if (entry.ClassId == player->getClass())
-          for (uint32 spellId : entry.SpellIds)
-            if (spellId && player->HasSpell(spellId))
-              talentSpells.insert(spellId);
+      for (AscensionCompatData::CoATalentEntry const* entry : cls->allTalents)
+        for (uint32 spellId : entry->SpellIds)
+          if (spellId && player->HasSpell(spellId))
+            talentSpells.insert(spellId);
       player->SendActionButtons(2);
       if (rememberBar)
         RememberBarButtons(player, previousSpecialization, talentSpells);
       barSpellsBefore = AscensionRemovedSpellActionBars::Capture(player);
     }
-    for (AscensionCompatData::CoATalentEntry const &entry :
-         AscensionCompatData::CoATalentEntries) {
-      if (entry.ClassId != player->getClass())
-        continue;
 
-      for (uint32 spellId : entry.SpellIds) {
-        if (!spellId || !visitedSpellIds.insert(spellId).second ||
+    ProgressionBatchScope batch(*this, player, true);
+    for (AscensionCompatData::CoATalentEntry const* entry : cls->allTalents)
+    {
+      for (uint32 spellId : entry->SpellIds)
+      {
+        if (!spellId || (keepSpells && keepSpells->contains(spellId)) ||
+            !visitedSpellIds.insert(spellId).second ||
             !player->HasSpell(spellId))
           continue;
 
@@ -2836,21 +3082,25 @@ public:
     player->UpdatePlayerSetting(ASCENSION_ACTIVE_SPEC_SETTING, 0, specializationId);
 
     uint32 const restored = restoreStoredBuild ? RestoreBuilds(player, specializationId) : 0;
-    uint32 granted = SynchronizeProgression(player);
+    if (nestedBatch && deferredCompletion)
+    {
+      deferredCompletion->hasBarSpells = true;
+      deferredCompletion->barSpellsBefore = std::move(barSpellsBefore);
+      deferredCompletion->hasSwitchNotice = true;
+      deferredCompletion->previousSpecialization = previousSpecialization;
+      deferredCompletion->removed = removed;
+      deferredCompletion->restored = restored;
+      deferredCompletion->sendInitialActionButtons = !restoreStoredBuild && !rememberBar;
+      return true;
+    }
+
+    uint32 const granted = batch.Flush();
     AscensionRemovedSpellActionBars::Reconcile(player, barSpellsBefore);
     if (restoreStoredBuild)
       RestoreBarButtons(player, specializationId, previousSpecialization);
     else if (!rememberBar)
       player->SendInitialActionButtons();
-    ChatHandler(player->GetSession())
-        .PSendSysMessage(
-            "Activated specialization {}. Stored the build of specialization {}, removed {} old talent "
-            "spell(s), restored {} stored rank(s) and granted {} automatic ability/passive spell(s).",
-            specializationId, previousSpecialization, removed, restored, granted);
-    LOG_INFO("coa",
-             "Switched {} (class {}) to local specialization {}: removed {} CoA spells, restored {} "
-             "stored ranks and granted {} automatic spells",
-             player->GetName(), uint32(player->getClass()), specializationId, removed, restored, granted);
+    SendSwitchSummary(player, specializationId, previousSpecialization, removed, restored, granted);
     return true;
   }
 
@@ -3023,10 +3273,9 @@ public:
 
     static uint32 GetSelectableFreeGroup(uint32 entryId)
     {
-        for (auto const& entry : AscensionCompatData::CoASelectableFreeEntries)
-            if (entry.EntryId == entryId)
-                return entry.GroupId;
-        return 0;
+        auto const& groups = GetProgressionTables().selectableFreeGroupByEntry;
+        auto const itr = groups.find(entryId);
+        return itr != groups.end() ? itr->second : 0;
     }
 
     static bool CanGrantAutomaticEntry(Player const* player,
@@ -3039,16 +3288,19 @@ public:
     static AscensionCoATalentState::HasSpell CarriedSpells(Player const* player)
     {
         std::unordered_set<uint32> carried;
+        ClassProgressionIndex const* cls = ClassIndex(player->getClass());
+        if (!cls)
+          return [carried = std::move(carried)](uint32 spellId) { return carried.contains(spellId); };
         auto const& dependencies = AscensionCompatData::CoAAutomaticDependencies;
-        for (AscensionCompatData::CoATalentEntry const& entry : AscensionCompatData::CoATalentEntries)
+        for (AscensionCompatData::CoATalentEntry const* entry : cls->automaticTalents)
         {
-            auto const dependency = std::lower_bound(dependencies.begin(), dependencies.end(), entry.EntryId,
-                [](AscensionCompatData::CoAAutomaticDependency const& value, uint32 id) { return value.EntryId < id; });
-            if (entry.ClassId != player->getClass() || entry.SpecId || entry.AECost || entry.TECost ||
-                GetSelectableFreeGroup(entry.EntryId) ||
-                (dependency != dependencies.end() && dependency->EntryId == entry.EntryId))
+            if (entry->SpecId)
                 continue;
-            for (uint32 spellId : entry.SpellIds)
+            auto const dependency = std::lower_bound(dependencies.begin(), dependencies.end(), entry->EntryId,
+                [](AscensionCompatData::CoAAutomaticDependency const& value, uint32 id) { return value.EntryId < id; });
+            if (dependency != dependencies.end() && dependency->EntryId == entry->EntryId)
+                continue;
+            for (uint32 spellId : entry->SpellIds)
                 if (spellId && player->HasSpell(spellId))
                     carried.insert(spellId);
         }
@@ -3112,21 +3364,133 @@ public:
     }
 
 private:
+    static ActiveBatch*& ActiveBatchSlot()
+    {
+        static thread_local ActiveBatch* slot = nullptr;
+        return slot;
+    }
+
+    static ProgressionTables BuildProgressionTables()
+    {
+        ProgressionTables tables;
+        for (AscensionCompatData::CoASelectableFreeEntry const& entry :
+             AscensionCompatData::CoASelectableFreeEntries)
+            tables.selectableFreeGroupByEntry.try_emplace(entry.EntryId, entry.GroupId);
+
+        std::map<std::pair<uint8, uint32>, uint32> paidOwners;
+        for (AscensionCompatData::CoATalentEntry const& entry : AscensionCompatData::CoATalentEntries)
+        {
+            if (entry.ClassId < MAX_CLASSES)
+            {
+                ClassProgressionIndex& cls = tables.byClass[entry.ClassId];
+                cls.allTalents.push_back(&entry);
+                bool const hasFreeGroup = tables.selectableFreeGroupByEntry.contains(entry.EntryId);
+                if (entry.AECost || entry.TECost)
+                    cls.paidTalents.push_back(&entry);
+                else if (!hasFreeGroup)
+                    cls.automaticTalents.push_back(&entry);
+                else
+                    cls.selectableFreeTalents.push_back(&entry);
+
+                decltype(entry.SpellIds) seen{};
+                for (std::size_t idx = 0; idx < entry.SpellIds.size(); ++idx)
+                {
+                    uint32 const spellId = entry.SpellIds[idx];
+                    if (!spellId)
+                        continue;
+                    cls.entrySpells.insert(spellId);
+                    bool duplicateInEntry = false;
+                    for (std::size_t prev = 0; prev < idx; ++prev)
+                        if (seen[prev] == spellId)
+                        {
+                            duplicateInEntry = true;
+                            break;
+                        }
+                    seen[idx] = spellId;
+                    if (!duplicateInEntry)
+                        ++cls.spellOwnerCount[spellId];
+                }
+            }
+            if (!entry.AECost && !entry.TECost)
+                continue;
+            for (uint32 spellId : entry.SpellIds)
+            {
+                if (!spellId)
+                    continue;
+                auto const [itr, inserted] = paidOwners.try_emplace({ entry.ClassId, spellId }, entry.EntryId);
+                if (!inserted && itr->second != entry.EntryId)
+                {
+                    tables.sharedPaidEntries.insert(itr->second);
+                    tables.sharedPaidEntries.insert(entry.EntryId);
+                }
+            }
+        }
+
+        for (AscensionCompatData::ClassSpell const& entry : AscensionCompatData::ClassSpells)
+            if (entry.ClassId < MAX_CLASSES)
+                tables.byClass[entry.ClassId].classSpells.push_back(&entry);
+        for (AscensionCompatData::ClassSpell const& entry : AscensionCompatData::LegacyGeneratedClassSpells)
+            if (entry.ClassId < MAX_CLASSES)
+                tables.byClass[entry.ClassId].legacyClassSpells.push_back(&entry);
+        for (AscensionLiveBaseline::Spell const& entry : AscensionLiveBaseline::Spells)
+            if (entry.ClassId < MAX_CLASSES)
+                tables.byClass[entry.ClassId].baselineSpells.push_back(&entry);
+        for (AscensionLiveBaseline::Proficiency const& entry : AscensionLiveBaseline::Proficiencies)
+            if (entry.ClassId < MAX_CLASSES)
+                tables.byClass[entry.ClassId].baselineProficiencies.insert(entry.SpellId);
+        for (AscensionCompatData::ClassSpell const& entry : AscensionCompatData::UnresolvedTrainerSpells)
+            if (entry.ClassId < MAX_CLASSES)
+                tables.byClass[entry.ClassId].unresolvedTrainerSpells.insert(entry.SpellId);
+        for (AscensionProgression::Rank const& rank : AscensionProgression::Ranks)
+        {
+            if (rank.ClassId < MAX_CLASSES)
+                tables.byClass[rank.ClassId].progressionRanks.push_back(&rank);
+            tables.rankRequiredLevelBySpell.try_emplace(rank.SpellId, rank.RequiredLevel);
+        }
+        for (AscensionCompatData::TaughtAbility const& entry : AscensionCompatData::TaughtAbilities)
+        {
+            if (entry.ClassId < MAX_CLASSES)
+                tables.byClass[entry.ClassId].taughtAbilities.push_back(&entry);
+            tables.taughtParentSpells.insert(entry.ParentSpellId);
+        }
+        for (AscensionCompatData::TalentReplacement const& entry : AscensionCompatData::TalentReplacements)
+        {
+            if (entry.ClassId < MAX_CLASSES)
+                tables.byClass[entry.ClassId].talentReplacements.push_back(&entry);
+            tables.replacementParentSpells.insert(entry.ParentSpellId);
+            tables.replacementOriginalRoots.insert(entry.OriginalSpellId);
+        }
+        for (AscensionCompatData::ProficiencyDefinition const& definition :
+             AscensionCompatData::ProficiencyDefinitions)
+            tables.proficiencySpells.insert(definition.SpellId);
+        for (AscensionCompatData::TalentProficiency const& entry : AscensionCompatData::TalentProficiencies)
+        {
+            if (entry.ClassId < MAX_CLASSES)
+                tables.byClass[entry.ClassId].talentProficienciesByProficiency[entry.ProficiencySpellId]
+                    .push_back(entry.TalentSpellId);
+            tables.talentProficiencySpells.insert(entry.TalentSpellId);
+        }
+        return tables;
+    }
+
     static uint32 SynchronizeAutomaticTalents(Player* player, uint32 specializationId)
     {
         if (player->GetLevel() == 1)
             return 0;
+        ClassProgressionIndex const* cls = ClassIndex(player->getClass());
+        if (!cls)
+            return 0;
         uint32 learned = 0;
         bool changed = true;
-        for (std::size_t pass = 0; changed && pass < AscensionCompatData::CoATalentEntries.size(); ++pass)
+        for (std::size_t pass = 0; changed && pass < cls->automaticTalents.size(); ++pass)
         {
             changed = false;
-            for (auto const& entry : AscensionCompatData::CoATalentEntries)
+            for (AscensionCompatData::CoATalentEntry const* entry : cls->automaticTalents)
             {
-                if (!CanGrantAutomaticEntry(player, entry, specializationId))
+                if (!CanGrantAutomaticEntry(player, *entry, specializationId))
                     continue;
 
-                uint32 spellId = entry.SpellIds[entry.SpellCount - 1];
+                uint32 spellId = entry->SpellIds[entry->SpellCount - 1];
                 if (!spellId || player->HasSpell(spellId) || !sSpellMgr->GetSpellInfo(spellId))
                     continue;
 
@@ -3165,6 +3529,127 @@ private:
   static constexpr std::size_t MAX_QUEUED_TALENT_REQUESTS = 8;
   std::unordered_map<uint32, std::deque<TalentRequest>> _pendingTalentRequests;
 };
+
+inline AscensionClassService::ProgressionBatchScope::ProgressionBatchScope(
+    AscensionClassService& service, Player* player, bool syncProgressionOnExit)
+    : _service(service), _player(player)
+{
+    if (!_player)
+        return;
+
+    uint32 const guid = _player->GetGUID().GetCounter();
+    ActiveBatch* active = ActiveBatchSlot();
+    if (active && active->guid == guid)
+    {
+        _batch = active;
+        if (syncProgressionOnExit)
+            _batch->runProgression = true;
+        return;
+    }
+
+    _prev = active;
+    _storage.guid = guid;
+    _storage.runProgression = syncProgressionOnExit;
+    _batch = &_storage;
+    ActiveBatchSlot() = _batch;
+    _ownsBatch = true;
+}
+
+inline AscensionClassService::ProgressionBatchScope::~ProgressionBatchScope()
+{
+    if (!_batch || _flushed)
+        return;
+
+    if (std::uncaught_exceptions() > 0)
+    {
+        _flushed = true;
+        if (_ownsBatch)
+            ActiveBatchSlot() = _prev;
+        return;
+    }
+
+    try
+    {
+        Flush();
+    }
+    catch (std::exception const& ex)
+    {
+        LOG_ERROR("coa", "ProgressionBatchScope destructor flush threw an exception: {}", ex.what());
+    }
+    catch (...)
+    {
+        LOG_ERROR("coa", "ProgressionBatchScope destructor flush threw an unknown exception.");
+    }
+}
+
+inline void AscensionClassService::ProgressionBatchScope::CancelProgressionSync()
+{
+    if (_ownsBatch && _batch)
+        _batch->runProgression = false;
+}
+
+inline uint32 AscensionClassService::ProgressionBatchScope::Flush()
+{
+    if (!_batch || _flushed)
+        return 0;
+
+    _flushed = true;
+    if (!_ownsBatch)
+        return 0;
+
+    uint32 granted = 0;
+    {
+        struct SlotRestore
+        {
+            ActiveBatch*& slot;
+            ActiveBatch* prev;
+            ~SlotRestore()
+            {
+                slot = prev;
+            }
+        } restore{ ActiveBatchSlot(), _prev };
+
+        if (_batch->runProgression)
+        {
+            _batch->runProgression = false;
+            granted = _service.SynchronizeProgression(_player);
+        }
+    }
+
+    uint32 const activeSpec = _service.GetActiveSpecialization(_player);
+    if (_batch->fistsDirty)
+    {
+        _batch->fistsDirty = false;
+        ReconcileRunemasterFists(_player, activeSpec);
+    }
+    if (_batch->echoesDirty)
+    {
+        _batch->echoesDirty = false;
+        SynchronizeAscensionRunemasterEchoes(_player, activeSpec);
+    }
+    if (_batch->taughtDirty)
+    {
+        _batch->taughtDirty = false;
+        _service.SynchronizeTaughtAbilities(_player);
+    }
+    if (_batch->replacementsDirty)
+    {
+        _batch->replacementsDirty = false;
+        _service.SynchronizeTalentReplacements(_player);
+    }
+    if (_batch->primalistDirty)
+    {
+        _batch->primalistDirty = false;
+        RemoveAscensionPrimalistWeapons(_player);
+    }
+    if (_batch->proficienciesDirty)
+    {
+        _batch->proficienciesDirty = false;
+        _service.SynchronizeProficiencies(_player);
+    }
+
+    return granted;
+}
 
 class AscensionResourceService
 {
@@ -4093,8 +4578,13 @@ public:
       return;
 
     PreparedPatchRows const &rows = GetPreparedPatchRows();
-    LOG_INFO("coa", "Prepared {} Spell rows for spell notices and {} race-restricted QuestSuperTrack rows",
-             rows.Spells.size(), rows.QuestSuperTracks.size());
+    LOG_INFO("coa",
+             "Prepared {} CreatureModelData, {} CreatureDisplayInfo, {} ItemDisplayInfo, {} Item, "
+             "{} Spell, {} SuperTrack, {} QuestSuperTrack, {} SkillLineAbility and {} SpellShapeshiftForm "
+             "patch rows for the client stream",
+             rows.CreatureModels.size(), rows.CreatureDisplayIds.size(), rows.ItemDisplayInfos.size(),
+             rows.Items.size(), rows.Spells.size(), rows.SuperTracks.size(), rows.QuestSuperTracks.size(),
+             rows.SkillLineAbilities.size(), rows.ShapeshiftForms.size());
     IndexClientSpells();
     IndexClientSpellRanks();
     IndexAdvancementEntryIds();
@@ -4107,6 +4597,9 @@ public:
     uint32 const guid = player->GetGUID().GetCounter();
     player->GetSession()->SetAscensionPatchStreamGuid(0);
     std::lock_guard lock(_mutex);
+    _sentItemRows.erase(guid);
+    _sentItemSpellRows.erase(guid);
+    _onDemandItemRows.erase(guid);
     _fallbackTimers[guid] = DISPLAY_PATCH_FALLBACK_DELAY_MS;
     std::lock_guard entries(_swapEntryMutex);
     _sentSwapEntries.erase(guid);
@@ -4114,28 +4607,67 @@ public:
 
   void OnPlayerLogout(Player *player) {
     uint32 const guid = player->GetGUID().GetCounter();
-    if (WorldSession* session = player->GetSession())
-      session->SetAscensionPatchStreamGuid(0);
+    PatchRowTally onDemand;
     {
+      if (WorldSession* session = player->GetSession())
+        session->SetAscensionPatchStreamGuid(0);
       std::lock_guard lock(_mutex);
+      _sentItemRows.erase(guid);
+      _sentItemSpellRows.erase(guid);
       _fallbackTimers.erase(guid);
+      if (auto node = _onDemandItemRows.extract(guid))
+        onDemand = node.mapped();
     }
-    std::lock_guard entries(_swapEntryMutex);
-    _sentSwapEntries.erase(guid);
-  }
-
-    std::vector<WorldPacket> ClientFileSpellRows()
     {
-        std::vector<WorldPacket> packets;
-        for (SpellPatchRow const& prepared : GetPreparedPatchRows().Spells)
-            if (std::optional<SpellPatchRow> const row = ClientSpellRow(prepared.Values[0]))
-                packets.push_back(BuildSpellRow(*row));
-        return packets;
+      std::lock_guard entries(_swapEntryMutex);
+      _sentSwapEntries.erase(guid);
     }
+
+    if (onDemand.Rows || onDemand.SpellRows)
+      LOG_INFO("coa", "Streamed {} Item and {} linked Spell patch rows ({} bytes) on demand to {} during the session",
+               onDemand.Rows, onDemand.SpellRows, onDemand.Bytes, player->GetName());
+  }
 
     static std::unordered_set<uint32> OwnedItemIds(Player* player)
     {
         return CollectOwnedItemIds(player);
+    }
+
+    void SendItemRowOnDemand(Player* player, uint32 itemId)
+    {
+        if (!ReceivesPatchRows(player))
+            return;
+
+        PreparedPatchRows const& rows = GetPreparedPatchRows();
+        std::optional<ItemPatchRow> const row = FindItemRow(rows, itemId);
+        if (!row)
+            return;
+
+        PatchRowTally const sent = SendItemRows(player, rows, { *row });
+        if (!sent.Rows && !sent.SpellRows)
+            return;
+
+        std::lock_guard lock(_mutex);
+        _onDemandItemRows[player->GetGUID().GetCounter()].Add(sent);
+    }
+
+    void ResendSkillLineAbilityRows(Player* player, uint32 spellId)
+    {
+        if (!ReceivesPatchRows(player))
+            return;
+
+        for (SkillLineAbilityPatchRow const& row : GetPreparedPatchRows().SkillLineAbilities)
+            if (!spellId || row[2] == spellId)
+                SendSkillLineAbilityRow(player, row);
+    }
+
+    void SendLearnedRecipeItemRows(Player* player, uint32 spellId)
+    {
+        if (!player->IsInWorld())
+            return;
+
+        for (uint32 itemId : RegisteredCraftedItemIds(spellId))
+            SendItemRowOnDemand(player, itemId);
     }
 
     void SendSpellNoticeRow(Player* player, uint32 spellId, bool hidden)
@@ -4143,7 +4675,7 @@ public:
         if (!IsAscensionCustomClass(player) || !ReceivesPatchRows(player) || !player->IsInWorld())
             return;
 
-        std::optional<SpellPatchRow> row = ClientSpellRow(spellId);
+        std::optional<SpellPatchRow> row = ClientSpellRow(player, spellId);
         if (!row || (row->Values[SPELL_ATTRIBUTES_FIELD] & (SPELL_ATTR0_IS_TRADESKILL | SPELL_ATTR0_DO_NOT_DISPLAY)))
             return;
 
@@ -4158,7 +4690,7 @@ public:
             !ReceivesPatchRows(player) || !player->IsInWorld())
             return;
 
-        std::optional<SpellPatchRow> row = ClientSpellRow(spellId);
+        std::optional<SpellPatchRow> row = ClientSpellRow(player, spellId);
         if (!row || ClientRankNumber(row->Strings[SPELL_WIRE_RANK]) > 1)
             return;
 
@@ -4251,14 +4783,105 @@ public:
       if (player->GetSession()->GetAscensionPatchStreamGuid() == guid)
         return;
       player->GetSession()->SetAscensionPatchStreamGuid(guid);
+      _sentItemRows.erase(guid);
+      _sentItemSpellRows.erase(guid);
       _fallbackTimers.erase(guid);
     }
+    WorldSession* session = player->GetSession();
+    bool const sendSpellVisuals = !session->HasAscensionSpellVisualRows();
+    session->SetAscensionSpellVisualRows();
+
+    std::vector<ItemPatchRow> itemRows;
+    std::unordered_set<uint32> itemIds = CollectOwnedItemIds(player);
+    itemIds.merge(CollectKnownRecipeItemIds(player));
+    for (uint32 itemId : itemIds)
+        if (std::optional<ItemPatchRow> const row = FindItemRow(rows, itemId))
+            itemRows.push_back(*row);
+
+    uint32 const startTime = getMSTime();
+
+    std::size_t bytes = SendLoadingScreenRow(player);
+
+    for (CreatureModelPatchRow const &row : rows.CreatureModels)
+      bytes += SendCreatureModelRow(player, row);
+
+    uint32 sent = 0;
+    for (uint32 displayId : rows.CreatureDisplayIds) {
+      if (CreatureDisplayInfoEntry const *entry =
+              sCreatureDisplayInfoStore.LookupEntry(displayId)) {
+        auto const textures = rows.CreatureDisplayTextures.find(displayId);
+        auto const alpha = rows.CreatureDisplayAlphas.find(displayId);
+        bytes += SendDisplayInfoRow(player, *entry,
+            textures != rows.CreatureDisplayTextures.end() ? &textures->second : nullptr,
+            alpha != rows.CreatureDisplayAlphas.end() ? alpha->second : uint8(255));
+        ++sent;
+      }
+    }
+
+    for (ItemDisplayInfoPatchRow const &row : rows.ItemDisplayInfos)
+      bytes += SendItemDisplayInfoRow(player, row);
+
+    PatchRowTally const sentItems = SendItemRows(player, rows, std::move(itemRows));
+    bytes += sentItems.Bytes;
+
+    uint32 sentSpells = sentItems.SpellRows;
+    for (SpellPatchRow const& row : rows.Spells)
+      if (!row.RequiresRegistration || Ascension::ClientSpellPatches::Instance().Contains(row.Values[0],
+          Ascension::ClientSpellPatches::Delivery::Login))
+      {
+        SpellPatchRow active = row;
+        ApplyServerSpellSelectors(active);
+        bytes += SendSpellRow(player, active);
+        ++sentSpells;
+      }
+
+    for (SuperTrackPatchRow const &row : rows.SuperTracks)
+      bytes += SendSuperTrackRow(player, row);
 
     for (QuestSuperTrackPatch const &patch : rows.QuestSuperTracks)
-      SendQuestSuperTrackRow(player, QuestSuperTrackRowFor(patch, player->getRaceMask()));
+      bytes += SendQuestSuperTrackRow(player, QuestSuperTrackRowFor(patch, player->getRaceMask()));
 
-    for (VanityCollectionPatchRow const &row : rows.VanityCollections)
-      SendVanityCollectionRow(player, row);
+    if (sendSpellVisuals)
+    {
+      bytes += SendSpellVisualRows(player, rows);
+      bytes += SendSoundEntryRows(player);
+    }
+
+    for (SkillLineAbilityPatchRow const& row : rows.SkillLineAbilities)
+        bytes += SendSkillLineAbilityRow(player, row);
+
+    for (ShapeshiftFormPatchRow const &row : rows.ShapeshiftForms)
+      bytes += SendShapeshiftFormRow(player, row);
+
+    for (VanityCollectionPatchRow const& row : rows.VanityCollections)
+      bytes += SendVanityCollectionRow(player, row);
+
+    for (VehicleSeatPatchRow const& row : rows.VehicleSeats)
+      bytes += SendVehicleSeatRow(player, row);
+
+    for (VehiclePatchRow const& row : rows.Vehicles)
+      bytes += SendVehicleRow(player, row);
+
+    for (NamedDbcPatchRow const& row : rows.WorldMapAreas)
+      bytes += SendNamedDbcRow(player, SMSG_PATCH_WORLD_MAP_AREA, row);
+
+    for (NamedDbcPatchRow const& row : rows.WorldMapOverlays)
+      bytes += SendNamedDbcRow(player, SMSG_PATCH_WORLD_MAP_OVERLAY, row);
+
+    LOG_INFO("coa",
+             "Streamed {} CreatureModelData, {} CreatureDisplayInfo, {} ItemDisplayInfo, {} of {} Item, "
+             "{} Spell, {} SuperTrack, {} QuestSuperTrack, {} SkillLineAbility, {} SpellShapeshiftForm, "
+             "{} VanityCollection, {} VehicleSeat, {} Vehicle, {} WorldMapArea and {} WorldMapOverlay "
+             "patch rows ({} bytes) to {} in {} ms",
+             rows.CreatureModels.size(), sent, rows.ItemDisplayInfos.size(), sentItems.Rows,
+             rows.Items.size(), sentSpells, rows.SuperTracks.size(), rows.QuestSuperTracks.size(),
+             rows.SkillLineAbilities.size(), rows.ShapeshiftForms.size(), rows.VanityCollections.size(),
+             rows.VehicleSeats.size(), rows.Vehicles.size(), rows.WorldMapAreas.size(),
+             rows.WorldMapOverlays.size(), bytes,
+             player->GetName(), GetMSTimeDiffToNow(startTime));
+
+    if (!rows.ShapeshiftForms.empty() && player->GetShapeshiftForm() != FORM_NONE)
+      player->ForceValuesUpdateAtIndex(UNIT_FIELD_BYTES_2);
   }
 
 private:
@@ -4268,6 +4891,17 @@ private:
            !player->GetSession()->IsBot();
   }
 
+  static constexpr std::size_t ITEM_DISPLAY_INFO_FIELD_COUNT = 25;
+  static constexpr std::array<uint8, 14> ITEM_DISPLAY_INFO_STRING_FIELDS = {
+      1, 2, 3, 4, 5, 6, 15, 16, 17, 18, 19, 20, 21, 22};
+
+  struct ItemDisplayInfoPatchRow {
+    std::array<uint32, ITEM_DISPLAY_INFO_FIELD_COUNT> Values{};
+    std::array<std::string, ITEM_DISPLAY_INFO_STRING_FIELDS.size()> Strings;
+  };
+
+  using ItemPatchRow = std::array<uint32, 8>;
+  using SuperTrackPatchRow = std::array<uint32, 8>;
   static constexpr uint32 QUEST_SUPER_TRACK_OBJECTIVE_COUNT = 4;
   static constexpr uint32 QUEST_SUPER_TRACK_NODES_PER_SLOT = 20;
   static constexpr uint32 QUEST_SUPER_TRACK_FIRST_NODE_FIELD = 2;
@@ -4299,6 +4933,85 @@ private:
     return row;
   }
 
+    static constexpr uint32 SKILL_LINE_ABILITY_DBC_FIELD_COUNT = 14;
+    using SkillLineAbilityPatchRow = std::array<uint32, SKILL_LINE_ABILITY_DBC_FIELD_COUNT>;
+
+  static constexpr uint32 SHAPESHIFT_FORM_DBC_FIELD_COUNT = 35;
+  static constexpr uint32 SHAPESHIFT_FORM_NAME_FIELD = 2;
+  static constexpr uint32 SHAPESHIFT_FORM_FIRST_NUMERIC_FIELD = 19;
+
+  struct ShapeshiftFormPatchRow {
+    std::array<uint32, 18> Values{};
+    std::string Name;
+  };
+
+  static constexpr uint32 VEHICLE_DBC_FIELD_COUNT = 40;
+  static constexpr uint32 VEHICLE_FIRST_STRING_FIELD = 29;
+  static constexpr uint32 VEHICLE_STRING_FIELD_COUNT = 4;
+  static constexpr uint32 VEHICLE_SEAT_DBC_FIELD_COUNT = 58;
+
+  struct VehiclePatchRow {
+    std::array<uint32, VEHICLE_DBC_FIELD_COUNT> Values{};
+    std::array<std::string, VEHICLE_STRING_FIELD_COUNT> Strings;
+  };
+
+  using VehicleSeatPatchRow = std::array<uint32, VEHICLE_SEAT_DBC_FIELD_COUNT>;
+
+  struct NamedDbcPatchRow {
+    std::vector<uint32> Values;
+    std::string Name;
+  };
+
+  struct NamedDbcPatchTable {
+    char const *Query;
+    char const *TableName;
+    uint32 FieldCount;
+    uint32 NameField;
+  };
+
+  static constexpr NamedDbcPatchTable WORLD_MAP_AREA_TABLE{
+      "SELECT `ID`, `MapID`, `AreaID`, `AreaName`, `LocLeft`, `LocRight`, `LocTop`, `LocBottom`, "
+      "`DisplayMapID`, `DefaultDungeonFloor`, `ParentWorldMapID` FROM `coa_client_world_map_area` ORDER BY `ID`",
+      "coa_client_world_map_area", 11, 3};
+
+  static constexpr NamedDbcPatchTable WORLD_MAP_OVERLAY_TABLE{
+      "SELECT `ID`, `MapAreaID`, `AreaID_1`, `AreaID_2`, `AreaID_3`, `AreaID_4`, `MapPointX`, `MapPointY`, "
+      "`TextureName`, `TextureWidth`, `TextureHeight`, `OffsetX`, `OffsetY`, `HitRectTop`, `HitRectLeft`, "
+      "`HitRectBottom`, `HitRectRight` FROM `coa_client_world_map_overlay` ORDER BY `ID`",
+      "coa_client_world_map_overlay", 17, 8};
+
+  static constexpr uint32 VANITY_COLLECTION_DBC_FIELD_COUNT = 77;
+  static constexpr uint32 VANITY_COLLECTION_DESCRIPTION_FIELD = 42;
+  static constexpr uint32 VANITY_COLLECTION_ADDITIONAL_TEXT_FIELD = 59;
+  static constexpr uint32 VANITY_COLLECTION_LEARNED_SPELL_FIELD = 76;
+
+  struct VanityCollectionPatchRow {
+    std::array<uint32, VANITY_COLLECTION_DBC_FIELD_COUNT> Values{};
+    std::string Artwork;
+    std::string Description;
+    std::string AdditionalText;
+  };
+
+  static constexpr uint32 CREATURE_MODEL_DATA_FIELD_COUNT = 28;
+  static constexpr uint32 CREATURE_MODEL_DATA_NAME_FIELD = 2;
+
+  struct CreatureModelPatchRow {
+    std::array<uint32, CREATURE_MODEL_DATA_FIELD_COUNT> Values{};
+    std::string ModelName;
+  };
+
+  struct PatchRowTally {
+    uint32 Rows = 0;
+    uint32 SpellRows = 0;
+    std::size_t Bytes = 0;
+
+    void Add(PatchRowTally const &other) {
+      Rows += other.Rows;
+      SpellRows += other.SpellRows;
+      Bytes += other.Bytes;
+    }
+  };
+
   static constexpr uint32 SPELL_DBC_FIELD_COUNT = 234;
   static constexpr uint32 SPELL_CLIENT_RECORD_DWORDS = 170;
   static constexpr uint32 LOCALIZED_STRING_DWORDS = 17;
@@ -4315,18 +5028,25 @@ private:
   static constexpr uint32 SPELL_CASTER_AURA_SPELL_FIELD = 24;
   static constexpr uint32 SPELL_EXCLUDE_CASTER_AURA_SPELL_FIELD = 26;
   static constexpr uint32 SPELL_CAST_TIME_INDEX_FIELD = 28;
+  static constexpr uint32 SPELL_RECOVERY_TIME_FIELD = 29;
   static constexpr uint32 SPELL_CATEGORY_RECOVERY_TIME_FIELD = 30;
   static constexpr uint32 SPELL_INTERRUPT_FLAGS_FIELD = 31;
   static constexpr uint32 SPELL_EFFECTS_FIELD = 71;
+  static constexpr uint32 SPELL_EFFECT_BASE_POINTS_FIELD = 80;
   static constexpr uint32 SPELL_EFFECT_TARGETS_FIELD = 86;
   static constexpr uint32 SPELL_EFFECT_TARGETS_B_FIELD = 89;
   static constexpr uint32 SPELL_FAMILY_NAME_FIELD = 208;
-  static constexpr std::array<uint32, 19> RANGED_PREPARATION_CLIENT_SPELLS = {
-      504582, 572343, 572344, 572345, 572383, 680902, 680903, 680904, 680905, 806288,
-      572614, 804136, 806876, 806877, 806878, 806879, 806880, 806881, 524870};
+  static constexpr std::array<uint32, 39> PATCH_ZG_CAST_TIME_CLIENT_SPELLS = {
+      500075, 572108, 572109, 572110, 572111, 572112, 572113,
+      504582, 806288, 680902, 680903, 680904, 680905, 572343, 572344, 572345, 572383,
+      524870, 804136, 806876, 806877, 806878, 806879, 806880, 806881, 572614,
+      680220, 680586, 680587, 680588, 680589,
+      801978, 804463, 804464, 804465, 804466, 804467, 804468, 804469};
   static constexpr uint32 SPELL_LEVEL_FIELD = 39;
+  static constexpr uint32 SPELL_RANGE_INDEX_FIELD = 46;
   static constexpr uint32 SPELL_VISUAL_FIELD = 131;
   static constexpr uint32 VAULT_CLIENT_SPELL = 500085;
+  static constexpr uint32 GUARDIAN_STANDARD_OF_RECOVERY_AURA = 500266;
   static constexpr uint32 CHARGE_SPELL_VISUAL = 867;
   static constexpr char const* REPLENISHMENT_FIELD_DESCRIPTION =
       "Nearby allies are restored: $/10;560751s1 Rage, Energy, Focus and Runic Power and $560819s1% base mana "
@@ -4349,23 +5069,31 @@ private:
     bool RequiresRegistration = false;
   };
 
-  static constexpr uint32 VANITY_COLLECTION_DBC_FIELD_COUNT = 77;
-  static constexpr uint32 VANITY_COLLECTION_DESCRIPTION_FIELD = 42;
-  static constexpr uint32 VANITY_COLLECTION_ADDITIONAL_TEXT_FIELD = 59;
-  static constexpr uint32 VANITY_COLLECTION_LEARNED_SPELL_FIELD = 76;
-
-  struct VanityCollectionPatchRow {
-    std::array<uint32, VANITY_COLLECTION_DBC_FIELD_COUNT> Values{};
-    std::string Artwork;
-    std::string Description;
-    std::string AdditionalText;
-  };
-
   struct PreparedPatchRows {
+    std::vector<uint32> CreatureDisplayIds;
+    std::vector<ItemDisplayInfoPatchRow> ItemDisplayInfos;
+    std::vector<ItemPatchRow> Items;
+    std::vector<std::size_t> ItemCapacityOrder;
+    std::unordered_set<uint32> SqlItemIds;
+    std::unordered_map<uint32, std::size_t> ItemRowIndexById;
     std::vector<SpellPatchRow> Spells;
     std::unordered_map<uint32, std::size_t> SpellRowIndexById;
+    std::vector<SuperTrackPatchRow> SuperTracks;
     std::vector<QuestSuperTrackPatch> QuestSuperTracks;
+    std::vector<SkillLineAbilityPatchRow> SkillLineAbilities;
+    std::vector<ShapeshiftFormPatchRow> ShapeshiftForms;
+    std::vector<CreatureModelPatchRow> CreatureModels;
     std::vector<VanityCollectionPatchRow> VanityCollections;
+    std::vector<VehicleSeatPatchRow> VehicleSeats;
+    std::vector<VehiclePatchRow> Vehicles;
+    std::vector<NamedDbcPatchRow> WorldMapAreas;
+    std::vector<NamedDbcPatchRow> WorldMapOverlays;
+    std::unordered_map<uint32, std::array<std::string, 4>> CreatureDisplayTextures;
+    std::unordered_map<uint32, uint8> CreatureDisplayAlphas;
+    std::vector<WorldPacket> SpellVisualPackets;
+    std::vector<WorldPacket> SpellVisualKitPackets;
+    std::vector<WorldPacket> SpellVisualKitModelAttachPackets;
+    std::vector<WorldPacket> SpellVisualEffectNamePackets;
   };
 
   static constexpr uint32 SPELL_ATTRIBUTES_FIELD = 4;
@@ -4522,12 +5250,20 @@ private:
     return RawSpellRow(dword, text);
   }
 
-  std::optional<SpellPatchRow> ClientSpellRow(uint32 spellId) {
+  std::optional<SpellPatchRow> ClientSpellRow(Player *player, uint32 spellId) {
     PreparedPatchRows const &rows = GetPreparedPatchRows();
     if (auto const found = rows.SpellRowIndexById.find(spellId); found != rows.SpellRowIndexById.end())
     {
       SpellPatchRow const &prepared = rows.Spells[found->second];
-      if (!prepared.RequiresRegistration || Ascension::ClientSpellPatches::Instance().Contains(spellId))
+      bool streamed = !prepared.RequiresRegistration || Ascension::ClientSpellPatches::Instance().Contains(spellId,
+          Ascension::ClientSpellPatches::Delivery::Login);
+      if (!streamed)
+      {
+        std::lock_guard lock(_mutex);
+        auto const sent = _sentItemSpellRows.find(player->GetGUID().GetCounter());
+        streamed = sent != _sentItemSpellRows.end() && sent->second.contains(spellId);
+      }
+      if (streamed)
       {
         SpellPatchRow row = prepared;
         ApplyServerSpellSelectors(row);
@@ -4604,6 +5340,75 @@ private:
     return itemIds;
   }
 
+    static std::vector<uint32> RegisteredCraftedItemIds(uint32 spellId)
+    {
+        std::vector<uint32> itemIds;
+        if (SpellInfo const* spellInfo = sSpellMgr->GetSpellInfo(spellId))
+            for (SpellEffectInfo const& effect : spellInfo->Effects)
+                if (effect.Effect == SPELL_EFFECT_CREATE_ITEM &&
+                    Ascension::ClientItemPatches::Instance().Contains(effect.ItemType))
+                    itemIds.push_back(effect.ItemType);
+        return itemIds;
+    }
+
+    static std::unordered_set<uint32> CollectKnownRecipeItemIds(Player* player)
+    {
+        std::unordered_set<uint32> itemIds;
+        for (auto const& [spellId, spell] : player->GetSpellMap())
+            if (spell->State != PLAYERSPELL_REMOVED)
+                for (uint32 itemId : RegisteredCraftedItemIds(spellId))
+                    itemIds.insert(itemId);
+        return itemIds;
+    }
+
+    static std::optional<ItemPatchRow> FindItemRow(PreparedPatchRows const& rows, uint32 itemId)
+    {
+        if (rows.SqlItemIds.contains(itemId) && !Ascension::ClientItemPatches::Instance().Contains(itemId))
+            return std::nullopt;
+        if (auto const row = rows.ItemRowIndexById.find(itemId); row != rows.ItemRowIndexById.end())
+            return rows.Items[row->second];
+        return ItemScaling::ClientRow(itemId);
+    }
+
+    PatchRowTally SendItemRows(Player* player, PreparedPatchRows const& rows, std::vector<ItemPatchRow> itemRows)
+    {
+        PatchRowTally sent;
+        std::lock_guard lock(_mutex);
+        std::unordered_set<uint32>& sentItemRows = _sentItemRows[player->GetGUID().GetCounter()];
+        std::unordered_set<uint32>& sentItemSpellRows = _sentItemSpellRows[player->GetGUID().GetCounter()];
+        auto const sendItem = [&](ItemPatchRow const& row)
+        {
+            if (sentItemRows.insert(row[0]).second)
+            {
+                sent.Bytes += SendItemRow(player, row);
+                ++sent.Rows;
+            }
+        };
+        for (std::size_t index : rows.ItemCapacityOrder)
+            if (auto const capacity = FindItemRow(rows, rows.Items[index][0]))
+            {
+                sendItem(*capacity);
+                break;
+            }
+        for (ItemPatchRow const& row : itemRows)
+        {
+            if (ItemTemplate const* item = sObjectMgr->GetItemTemplate(row[0]))
+                for (auto const& spell : item->Spells)
+                    if (spell.SpellId > 0 && Ascension::ClientSpellPatches::Instance().Contains(spell.SpellId,
+                        Ascension::ClientSpellPatches::Delivery::Item))
+                        if (auto const found = rows.SpellRowIndexById.find(spell.SpellId);
+                            found != rows.SpellRowIndexById.end() && sentItemSpellRows.insert(spell.SpellId).second)
+                        {
+                            SpellPatchRow active = rows.Spells[found->second];
+                            ApplyServerSpellSelectors(active);
+                            sent.Bytes += SendSpellRow(player, active);
+                            ++sent.SpellRows;
+                        }
+            sendItem(row);
+        }
+        return sent;
+    }
+
   static std::size_t SendRowPacket(Player *player, WorldPacket const &packet) {
     player->GetSession()->SendPacket(&packet);
     return packet.size();
@@ -4615,7 +5420,293 @@ private:
       packet.append(reinterpret_cast<uint8 const *>(text.data()), text.size());
   }
 
-  static std::size_t SendVanityCollectionRow(Player *player, VanityCollectionPatchRow const &row) {
+  std::size_t SendLoadingScreenRow(Player *player) const {
+    WorldPacket packet(SMSG_PATCH_LOADING_SCREENS, 24);
+    uint8 loadingScreenRow[16] = {};
+    packet.append(loadingScreenRow, sizeof(loadingScreenRow));
+    packet << uint32(0) << uint32(0);
+    return SendRowPacket(player, packet);
+  }
+
+  std::size_t SendDisplayInfoRow(Player *player,
+                                 CreatureDisplayInfoEntry const &entry,
+                                 std::array<std::string, 4> const *textures,
+                                 uint8 alpha = 255) const {
+    WorldPacket packet(SMSG_PATCH_CREATURE_DISPLAY_INFO, 80);
+
+    uint32 const soundId = 0;
+    uint8 displayRow[64] = {};
+    std::memcpy(displayRow + 0x00, &entry.Displayid, sizeof(uint32));
+    std::memcpy(displayRow + 0x04, &entry.ModelId, sizeof(uint32));
+    std::memcpy(displayRow + 0x08, &soundId, sizeof(uint32));
+    std::memcpy(displayRow + 0x0C, &entry.ExtendedDisplayInfoID, sizeof(uint32));
+    std::memcpy(displayRow + 0x10, &entry.scale, sizeof(float));
+    displayRow[0x14] = alpha;
+
+    packet.append(displayRow, sizeof(displayRow));
+    for (uint8 stringIndex = 0; stringIndex < 4; ++stringIndex)
+    {
+      if (textures)
+        AppendSizedString(packet, (*textures)[stringIndex]);
+      else
+        packet << uint32(0);
+    }
+
+    return SendRowPacket(player, packet);
+  }
+
+  std::size_t SendCreatureModelRow(Player *player,
+                                   CreatureModelPatchRow const &row) const {
+    WorldPacket packet(SMSG_PATCH_CREATURE_MODEL_DATA,
+                       row.Values.size() * sizeof(uint32) + sizeof(uint32) + row.ModelName.size());
+    for (uint32 value : row.Values)
+      packet << value;
+    AppendSizedString(packet, row.ModelName);
+    return SendRowPacket(player, packet);
+  }
+
+  std::size_t SendItemDisplayInfoRow(Player *player,
+                                     ItemDisplayInfoPatchRow const &row) const {
+    WorldPacket packet(SMSG_PATCH_ITEM_DISPLAY_INFO, 160);
+    for (uint32 value : row.Values)
+      packet << value;
+    for (std::string const &text : row.Strings)
+      AppendSizedString(packet, text);
+    return SendRowPacket(player, packet);
+  }
+
+  std::size_t SendItemRow(Player *player, ItemPatchRow const &row) const {
+    WorldPacket packet(SMSG_PATCH_ITEM, row.size() * sizeof(uint32));
+    for (uint32 value : row)
+      packet << value;
+    return SendRowPacket(player, packet);
+  }
+
+  static WorldPacket BuildSpellVisualRowPacket(uint16 opcode, std::vector<uint32> const& values)
+  {
+    WorldPacket packet(opcode, values.size() * sizeof(uint32));
+    for (uint32 value : values)
+      packet << value;
+    return packet;
+  }
+
+  static void LoadSpellVisualPatchRows(PreparedPatchRows& rows)
+  {
+    if (QueryResult result = WorldDatabase.Query(
+            "SELECT `ID`, `PrecastKit`, `CastKit`, `ImpactKit`, `StateKit`, `StateDoneKit`, `ChannelKit`, "
+            "`HasMissile`, `MissileModel`, `MissilePathType`, `MissileDestinationAttachment`, `MissileSound`, "
+            "`AnimEventSoundID`, `Flags`, `CasterImpactKit`, `TargetImpactKit`, `MissileAttachment`, "
+            "`MissileFollowGroundHeight`, `MissileFollowGroundDropSpeed`, `MissileFollowGroundApproach`, "
+            "`MissileFollowGroundFlags`, `MissileMotion`, `MissileTargetingKit`, `InstantAreaKit`, "
+            "`ImpactAreaKit`, `PersistentAreaKit`, `MissileCastOffsetX`, `MissileCastOffsetY`, "
+            "`MissileCastOffsetZ`, `MissileImpactOffsetX`, `MissileImpactOffsetY`, `MissileImpactOffsetZ` "
+            "FROM `spellvisual_dbc`"))
+    {
+      rows.SpellVisualPackets.reserve(static_cast<std::size_t>(result->GetRowCount()));
+      do
+      {
+        Field* fields = result->Fetch();
+        std::vector<uint32> values(32);
+        for (uint32 i = 0; i < 26; ++i)
+          values[i] = fields[i].Get<uint32>();
+        for (uint32 i = 26; i < 32; ++i)
+          values[i] = std::bit_cast<uint32>(fields[i].Get<float>());
+        rows.SpellVisualPackets.push_back(BuildSpellVisualRowPacket(SMSG_PATCH_SPELL_VISUAL, values));
+      } while (result->NextRow());
+    }
+
+    if (QueryResult result = WorldDatabase.Query("SELECT * FROM `spellvisualkit_dbc`");
+        result && result->GetFieldCount() >= 38)
+    {
+      rows.SpellVisualKitPackets.reserve(static_cast<std::size_t>(result->GetRowCount()));
+      do
+      {
+        Field* fields = result->Fetch();
+        std::vector<uint32> values(38);
+        for (uint32 i = 0; i < 38; ++i)
+          values[i] = fields[i].Get<uint32>();
+        rows.SpellVisualKitPackets.push_back(BuildSpellVisualRowPacket(SMSG_PATCH_SPELL_VISUAL_KIT, values));
+      } while (result->NextRow());
+    }
+
+    if (QueryResult result = WorldDatabase.Query(
+            "SELECT `ID`, `ParentSpellVisualKitID`, `SpellVisualEffectNameID`, `AttachmentID`, `OffsetX`, "
+            "`OffsetY`, `OffsetZ`, `Yaw`, `Pitch`, `Roll` FROM `spellvisualkitmodelattach_dbc`"))
+    {
+      rows.SpellVisualKitModelAttachPackets.reserve(static_cast<std::size_t>(result->GetRowCount()));
+      do
+      {
+        Field* fields = result->Fetch();
+        std::vector<uint32> values(10);
+        for (uint32 i = 0; i < 4; ++i)
+          values[i] = fields[i].Get<uint32>();
+        for (uint32 i = 4; i < 10; ++i)
+          values[i] = std::bit_cast<uint32>(fields[i].Get<float>());
+        rows.SpellVisualKitModelAttachPackets.push_back(
+            BuildSpellVisualRowPacket(SMSG_PATCH_SPELL_VISUAL_KIT_MODEL_ATTACH, values));
+      } while (result->NextRow());
+    }
+
+    if (QueryResult result = WorldDatabase.Query(
+            "SELECT `ID`, `Name`, `FilePath`, `Scale`, `Scale2`, `MinScale`, `MaxScale` "
+            "FROM `spellvisualeffectname_dbc`"))
+    {
+      rows.SpellVisualEffectNamePackets.reserve(static_cast<std::size_t>(result->GetRowCount()));
+      do
+      {
+        Field* fields = result->Fetch();
+        WorldPacket packet(SMSG_PATCH_SPELL_VISUAL_EFFECT_NAME, 28 + 64);
+        packet << uint32(fields[0].Get<uint32>());
+        AppendSizedString(packet, fields[1].Get<std::string>());
+        AppendSizedString(packet, fields[2].Get<std::string>());
+        for (uint32 i = 3; i < 7; ++i)
+          packet << fields[i].Get<float>();
+        rows.SpellVisualEffectNamePackets.push_back(std::move(packet));
+      } while (result->NextRow());
+    }
+  }
+
+  std::size_t SendSpellVisualRows(Player* player, PreparedPatchRows const& rows) const
+  {
+    std::size_t bytes = 0;
+    for (WorldPacket const& packet : rows.SpellVisualPackets)
+      bytes += SendRowPacket(player, packet);
+    for (WorldPacket const& packet : rows.SpellVisualKitPackets)
+      bytes += SendRowPacket(player, packet);
+    for (WorldPacket const& packet : rows.SpellVisualKitModelAttachPackets)
+      bytes += SendRowPacket(player, packet);
+    for (WorldPacket const& packet : rows.SpellVisualEffectNamePackets)
+      bytes += SendRowPacket(player, packet);
+
+    LOG_INFO("coa", "Streamed {} SpellVisual, {} SpellVisualKit, {} attach and {} effect rows to {}",
+             rows.SpellVisualPackets.size(), rows.SpellVisualKitPackets.size(),
+             rows.SpellVisualKitModelAttachPackets.size(), rows.SpellVisualEffectNamePackets.size(),
+             player->GetName());
+
+    return bytes;
+  }
+
+  std::size_t SendSoundEntryRows(Player *player) const {
+    constexpr uint32 SOUND_ID = 10045;
+
+    std::vector<uint32> values(30, 0);
+    values[0] = SOUND_ID;
+    values[1] = 1;
+    for (uint32 i = 13; i <= 22; ++i)
+      values[i] = 1;
+    values[24] = 1061997773;
+    values[26] = 1090519040;
+    values[27] = 1110704128;
+
+    std::vector<std::string> strings;
+    strings.emplace_back("FX_SHA_Whirlwind_Channel_02");
+    strings.emplace_back("fx_sha_whirlwind_channel_02.ogg");
+    strings.resize(11);
+    strings.emplace_back("Sound\\Spells");
+
+    WorldPacket packet(SMSG_PATCH_SOUND_ENTRIES, values.size() * sizeof(uint32) + 512);
+    for (uint32 value : values)
+      packet << value;
+    for (std::string const &text : strings)
+      AppendSizedString(packet, text);
+
+    LOG_INFO("coa", "Streamed custom tornado SoundEntries row {} ({} bytes) to {}", SOUND_ID, packet.size(),
+             player->GetName());
+    return SendRowPacket(player, packet);
+  }
+
+  std::size_t SendSpellRow(Player *player, SpellPatchRow const &row) const {
+    WorldPacket packet(SMSG_PATCH_SPELL,
+                       row.Values.size() * sizeof(uint32) + 1024);
+    for (uint32 value : row.Values)
+      packet << value;
+    for (std::string const &text : row.Strings)
+      AppendSizedString(packet, text);
+    return SendRowPacket(player, packet);
+  }
+
+  std::size_t SendSuperTrackRow(Player *player,
+                                SuperTrackPatchRow const &row) const {
+    WorldPacket packet(SMSG_PATCH_SUPER_TRACK, row.size() * sizeof(uint32));
+    for (uint32 value : row)
+      packet << value;
+    return SendRowPacket(player, packet);
+  }
+
+  std::size_t SendQuestSuperTrackRow(Player *player,
+                                     QuestSuperTrackPatchRow const &row) const {
+    WorldPacket packet(SMSG_PATCH_QUEST_SUPER_TRACK, row.size() * sizeof(uint32));
+    for (uint32 value : row)
+      packet << value;
+    return SendRowPacket(player, packet);
+  }
+
+    static std::size_t SendSkillLineAbilityRow(Player* player, SkillLineAbilityPatchRow const& row)
+    {
+        WorldPacket packet(SMSG_PATCH_SKILL_LINE_ABILITY, row.size() * sizeof(uint32));
+        for (uint32 value : row)
+            packet << value;
+        return SendRowPacket(player, packet);
+    }
+
+    static std::vector<SkillLineAbilityPatchRow> LoadSkillLineAbilityPatchRows()
+    {
+        std::vector<SkillLineAbilityPatchRow> rows;
+        PreparedQueryResult result = WorldDatabase.Query(
+            WorldDatabase.GetPreparedStatement(WORLD_SEL_CLIENT_SKILL_LINE_ABILITIES));
+        if (!result)
+            return rows;
+
+        std::map<uint32, uint32> skillLines;
+        do
+        {
+            Field const* fields = result->Fetch();
+            uint32 const id = fields[0].Get<uint32>();
+            uint32 const skillLine = fields[1].Get<uint32>();
+            if (sSkillLineStore.LookupEntry(skillLine))
+                skillLines[id] = skillLine;
+            else
+                LOG_ERROR("coa", "coa_client_skill_line_ability {} has unknown SkillLine {}", id, skillLine);
+        } while (result->NextRow());
+
+        for (auto skillLine = skillLines.begin(); skillLine != skillLines.end();)
+        {
+            SkillLineAbilityEntry const* entry = sSkillLineAbilityStore.LookupEntry(skillLine->first);
+            if (!entry || !entry->Spell)
+            {
+                LOG_ERROR("coa", "coa_client_skill_line_ability {} has no SkillLineAbility row", skillLine->first);
+                skillLine = skillLines.erase(skillLine);
+                continue;
+            }
+
+            SkillLineAbilityPatchRow& row = rows.emplace_back();
+            row[0] = entry->ID;
+            row[1] = skillLine->second;
+            row[2] = entry->Spell;
+            row[3] = entry->RaceMask;
+            row[4] = entry->ClassMask;
+            row[7] = entry->MinSkillLineRank;
+            row[8] = entry->SupercededBySpell;
+            row[9] = entry->AcquireMethod;
+            row[10] = entry->TrivialSkillLineRankHigh;
+            row[11] = entry->TrivialSkillLineRankLow;
+            skillLine = skillLines.erase(skillLine);
+        }
+        return rows;
+    }
+
+  std::size_t SendShapeshiftFormRow(Player *player,
+                                   ShapeshiftFormPatchRow const &row) const {
+    WorldPacket packet(SMSG_PATCH_SPELL_SHAPESHIFT_FORM,
+                       row.Values.size() * sizeof(uint32) + sizeof(uint32) + row.Name.size());
+    for (uint32 value : row.Values)
+      packet << value;
+    AppendSizedString(packet, row.Name);
+    return SendRowPacket(player, packet);
+  }
+
+  static std::size_t SendVanityCollectionRow(Player* player, VanityCollectionPatchRow const& row)
+  {
     WorldPacket packet(SMSG_PATCH_VANITY_COLLECTION, VANITY_COLLECTION_DBC_FIELD_COUNT * sizeof(uint32) + 256);
     for (uint32 field = 0; field < 3; ++field)
       packet << row.Values[field];
@@ -4637,8 +5728,7 @@ private:
     ClientDBC vanity;
     if (!vanity.Load(GetClientDBCPath("VanityCollection.dbc"), VANITY_COLLECTION_DBC_FIELD_COUNT))
     {
-      LOG_ERROR("coa", "Cannot read the client VanityCollection.dbc; coa_client_vanity_collection prices are not "
-                       "streamed");
+      LOG_ERROR("coa", "Cannot read the client VanityCollection.dbc; coa_client_vanity_collection rows are not streamed");
       return rows;
     }
 
@@ -4663,30 +5753,184 @@ private:
 
     for (auto const &[itemId, price] : prices)
       LOG_ERROR("coa", "coa_client_vanity_collection {} has no VanityCollection.dbc row", itemId);
-    LOG_INFO("coa", "{} VanityCollection price rows stream at login", rows.size());
     return rows;
   }
 
-  static WorldPacket BuildSpellRow(SpellPatchRow const &row) {
-    WorldPacket packet(SMSG_PATCH_SPELL,
-                       row.Values.size() * sizeof(uint32) + 1024);
+  std::size_t SendVehicleRow(Player *player, VehiclePatchRow const &row) const {
+    std::size_t size = row.Values.size() * sizeof(uint32);
+    for (std::string const &text : row.Strings)
+      size += sizeof(uint32) + text.size();
+    WorldPacket packet(SMSG_PATCH_VEHICLE, size);
     for (uint32 value : row.Values)
       packet << value;
     for (std::string const &text : row.Strings)
       AppendSizedString(packet, text);
-    return packet;
+    return SendRowPacket(player, packet);
   }
 
-  std::size_t SendSpellRow(Player *player, SpellPatchRow const &row) const {
-    return SendRowPacket(player, BuildSpellRow(row));
-  }
-
-  std::size_t SendQuestSuperTrackRow(Player *player,
-                                     QuestSuperTrackPatchRow const &row) const {
-    WorldPacket packet(SMSG_PATCH_QUEST_SUPER_TRACK, row.size() * sizeof(uint32));
+  std::size_t SendVehicleSeatRow(Player *player, VehicleSeatPatchRow const &row) const {
+    WorldPacket packet(SMSG_PATCH_VEHICLE_SEAT, row.size() * sizeof(uint32));
     for (uint32 value : row)
       packet << value;
     return SendRowPacket(player, packet);
+  }
+
+  static uint32 DbcColumnWord(Field &field) {
+    switch (field.GetType())
+    {
+      case DatabaseFieldTypes::Float:
+      case DatabaseFieldTypes::Double:
+        return std::bit_cast<uint32>(field.Get<float>());
+      default:
+        return static_cast<uint32>(field.Get<int32>());
+    }
+  }
+
+  std::size_t SendNamedDbcRow(Player *player, uint16 opcode, NamedDbcPatchRow const &row) const {
+    WorldPacket packet(opcode, (row.Values.size() + 1) * sizeof(uint32) + row.Name.size());
+    for (uint32 value : row.Values)
+      packet << value;
+    AppendSizedString(packet, row.Name);
+    return SendRowPacket(player, packet);
+  }
+
+  static std::vector<NamedDbcPatchRow> LoadNamedDbcPatchRows(NamedDbcPatchTable const &table) {
+    std::vector<NamedDbcPatchRow> rows;
+    QueryResult result = WorldDatabase.Query(table.Query);
+    if (!result)
+      return rows;
+
+    do {
+      Field *fields = result->Fetch();
+      NamedDbcPatchRow &row = rows.emplace_back();
+      row.Values.resize(table.FieldCount);
+      for (uint32 column = 0; column < table.FieldCount; ++column)
+      {
+        if (column == table.NameField)
+          row.Name = fields[column].Get<std::string>();
+        else
+          row.Values[column] = DbcColumnWord(fields[column]);
+      }
+    } while (result->NextRow());
+    return rows;
+  }
+
+  static std::vector<VehiclePatchRow> LoadVehiclePatchRows() {
+    std::vector<VehiclePatchRow> rows;
+    QueryResult result = WorldDatabase.Query("SELECT * FROM `vehicle_dbc` ORDER BY `ID`");
+    if (!result)
+      return rows;
+
+    if (result->GetFieldCount() != VEHICLE_DBC_FIELD_COUNT)
+    {
+      LOG_ERROR("coa", "vehicle_dbc has {} columns, expected {}; Vehicle rows are not streamed",
+                result->GetFieldCount(), VEHICLE_DBC_FIELD_COUNT);
+      return rows;
+    }
+
+    do {
+      Field *fields = result->Fetch();
+      VehiclePatchRow &row = rows.emplace_back();
+      for (uint32 column = 0; column < VEHICLE_DBC_FIELD_COUNT; ++column)
+      {
+        if (column >= VEHICLE_FIRST_STRING_FIELD &&
+            column < VEHICLE_FIRST_STRING_FIELD + VEHICLE_STRING_FIELD_COUNT)
+        {
+          if (!fields[column].IsNull())
+            row.Strings[column - VEHICLE_FIRST_STRING_FIELD] = fields[column].Get<std::string>();
+          continue;
+        }
+        row.Values[column] = DbcColumnWord(fields[column]);
+      }
+    } while (result->NextRow());
+    return rows;
+  }
+
+  static std::vector<VehicleSeatPatchRow> LoadVehicleSeatPatchRows() {
+    std::vector<VehicleSeatPatchRow> rows;
+    QueryResult result = WorldDatabase.Query("SELECT * FROM `vehicleseat_dbc` ORDER BY `ID`");
+    if (!result)
+      return rows;
+
+    if (result->GetFieldCount() != VEHICLE_SEAT_DBC_FIELD_COUNT)
+    {
+      LOG_ERROR("coa", "vehicleseat_dbc has {} columns, expected {}; VehicleSeat rows are not streamed",
+                result->GetFieldCount(), VEHICLE_SEAT_DBC_FIELD_COUNT);
+      return rows;
+    }
+
+    do {
+      Field *fields = result->Fetch();
+      VehicleSeatPatchRow &row = rows.emplace_back();
+      for (uint32 column = 0; column < VEHICLE_SEAT_DBC_FIELD_COUNT; ++column)
+        row[column] = DbcColumnWord(fields[column]);
+    } while (result->NextRow());
+    return rows;
+  }
+
+  static std::vector<ShapeshiftFormPatchRow> LoadShapeshiftFormPatchRows() {
+    std::vector<ShapeshiftFormPatchRow> rows;
+    QueryResult result = WorldDatabase.Query(
+        "SELECT `ID`, `BonusActionBar` FROM `coa_client_shapeshift_form` ORDER BY `ID`");
+    if (!result)
+      return rows;
+
+    std::map<uint32, uint32> bonusBars;
+    do {
+      Field const *fields = result->Fetch();
+      bonusBars[fields[0].Get<uint32>()] = fields[1].Get<uint32>();
+    } while (result->NextRow());
+
+    ClientDBC forms;
+    std::filesystem::path const serverDbc =
+        std::filesystem::path(sWorld->GetDataPath()) / "dbc" / "SpellShapeshiftForm.dbc";
+    if (!forms.Load(serverDbc.string(), SHAPESHIFT_FORM_DBC_FIELD_COUNT))
+    {
+      LOG_ERROR("coa", "Cannot read {}; coa_client_shapeshift_form rows are not streamed", serverDbc.generic_string());
+      return rows;
+    }
+
+    for (uint32 index = 0; index < forms.GetRecordCount(); ++index)
+    {
+      ClientDBC::Record const record = forms.GetRecord(index);
+      auto const bonusBar = bonusBars.find(record.GetUInt32(0));
+      if (bonusBar == bonusBars.end())
+        continue;
+
+      ShapeshiftFormPatchRow &row = rows.emplace_back();
+      row.Values[0] = bonusBar->first;
+      row.Values[1] = bonusBar->second;
+      for (uint32 slot = 2; slot < row.Values.size(); ++slot)
+        row.Values[slot] = record.GetUInt32(SHAPESHIFT_FORM_FIRST_NUMERIC_FIELD + slot - 2);
+      row.Name = std::string(record.GetString(SHAPESHIFT_FORM_NAME_FIELD));
+      bonusBars.erase(bonusBar);
+    }
+
+    for (auto const &[form, bonusBar] : bonusBars)
+      LOG_ERROR("coa", "coa_client_shapeshift_form {} has no SpellShapeshiftForm.dbc row", form);
+    return rows;
+  }
+
+  static std::vector<SuperTrackPatchRow> LoadSuperTrackPatchRows() {
+    std::vector<SuperTrackPatchRow> rows;
+    QueryResult result = WorldDatabase.Query(
+        "SELECT `ID`, `MapID`, `PositionX`, `PositionY`, `PositionZ`, "
+        "`Radius`, `NextID`, `Flags` FROM `coa_client_super_track` ORDER BY `ID`");
+    if (!result)
+      return rows;
+
+    do {
+      Field const *fields = result->Fetch();
+      SuperTrackPatchRow &row = rows.emplace_back();
+      row[0] = fields[0].Get<uint32>();
+      row[1] = fields[1].Get<uint32>();
+      for (uint8 index = 2; index < 6; ++index)
+        row[index] = std::bit_cast<uint32>(fields[index].Get<float>());
+      row[6] = fields[6].Get<uint32>();
+      row[7] = fields[7].Get<uint32>();
+    } while (result->NextRow());
+
+    return rows;
   }
 
   static std::vector<QuestSuperTrackPatch> LoadQuestSuperTrackPatchRows() {
@@ -4729,9 +5973,6 @@ private:
       rows.back().AllowableRaces[field] = fields[5].Get<uint32>();
     } while (result->NextRow());
 
-    std::erase_if(rows, [](QuestSuperTrackPatch const &patch) {
-      return std::ranges::all_of(patch.AllowableRaces, [](uint32 races) { return races == 0; });
-    });
     return rows;
   }
 
@@ -4739,27 +5980,260 @@ private:
     std::lock_guard lock(_cacheMutex);
     if (!_rowsPrepared)
     {
+      std::filesystem::path const clientDbcDirectory =
+          ResolveClientDbcDirectory();
+      _rows.CreatureDisplayIds = BuildDisplayPatchRows(clientDbcDirectory);
+      _rows.ItemDisplayInfos =
+          BuildItemDisplayInfoPatchRows(clientDbcDirectory);
+      _rows.Items = BuildItemPatchRows(clientDbcDirectory, _rows.SqlItemIds);
+      for (std::size_t index = 0; index < _rows.Items.size(); ++index)
+      {
+        _rows.ItemRowIndexById.emplace(_rows.Items[index][0], index);
+        _rows.ItemCapacityOrder.push_back(index);
+      }
+      std::sort(_rows.ItemCapacityOrder.begin(), _rows.ItemCapacityOrder.end(),
+          [this](std::size_t left, std::size_t right) { return _rows.Items[left][0] > _rows.Items[right][0]; });
       _rows.Spells = BuildSpellPatchRows();
       for (std::size_t index = 0; index < _rows.Spells.size(); ++index)
         _rows.SpellRowIndexById.emplace(_rows.Spells[index].Values[0], index);
+      _rows.SuperTracks = LoadSuperTrackPatchRows();
       _rows.QuestSuperTracks = LoadQuestSuperTrackPatchRows();
+      _rows.SkillLineAbilities = LoadSkillLineAbilityPatchRows();
+      _rows.ShapeshiftForms = LoadShapeshiftFormPatchRows();
       _rows.VanityCollections = LoadVanityCollectionPatchRows();
+      _rows.VehicleSeats = LoadVehicleSeatPatchRows();
+      _rows.Vehicles = LoadVehiclePatchRows();
+      _rows.WorldMapAreas = LoadNamedDbcPatchRows(WORLD_MAP_AREA_TABLE);
+      _rows.WorldMapOverlays = LoadNamedDbcPatchRows(WORLD_MAP_OVERLAY_TABLE);
+      _rows.CreatureModels = BuildCreatureModelPatchRows();
+      _rows.CreatureDisplayTextures = LoadCreatureDisplayTextureRows();
+      _rows.CreatureDisplayAlphas = LoadCreatureDisplayAlphaRows();
+      LoadSpellVisualPatchRows(_rows);
       _rowsPrepared = true;
     }
     return _rows;
   }
 
-  static uint32 RangedPreparationCastTimeIndex(int32 base) {
-    static std::unordered_map<int32, uint32> const rows = [] {
-      std::unordered_map<int32, uint32> found;
-      for (uint32 id = 0; id < 4096; ++id)
-        if (SpellCastTimesEntry const *entry = sSpellCastTimesStore.LookupEntry(id))
-          if (entry->CastTime > 0)
-            found.emplace(entry->CastTime, id);
-      return found;
-    }();
-    auto const row = rows.find(base + 500);
-    return row == rows.end() ? 0 : row->second;
+  static std::filesystem::path ResolveClientDbcDirectory() {
+    std::string const configuredDirectory(
+        ascensionCompatConfig.GetConfigValue<std::string>(
+            AscensionCompatConfig::CLIENT_DBC_DIRECTORY));
+    if (!configuredDirectory.empty())
+      return configuredDirectory;
+    return std::filesystem::path(sWorld->GetDataPath()) / "dbc_clientset";
+  }
+
+  static std::optional<std::unordered_set<uint32>>
+  LoadDbcIds(std::filesystem::path const &path, uint32 minimumDWords) {
+    ClientDBC file;
+    if (!file.Load(path.string(), minimumDWords))
+      return std::nullopt;
+
+    std::unordered_set<uint32> ids;
+    ids.reserve(file.GetRecordCount());
+    for (uint32 row = 0; row < file.GetRecordCount(); ++row)
+      ids.insert(file.GetRecord(row).GetUInt32(0));
+    return ids;
+  }
+
+  static bool IsItemDisplayInfoStringField(uint8 field) {
+    return std::ranges::find(ITEM_DISPLAY_INFO_STRING_FIELDS, field) !=
+           ITEM_DISPLAY_INFO_STRING_FIELDS.end();
+  }
+
+  static std::vector<ItemDisplayInfoPatchRow>
+  BuildItemDisplayInfoPatchRows(std::filesystem::path const &clientDbcDirectory) {
+    std::vector<ItemDisplayInfoPatchRow> rows = LoadItemDisplayInfoPatchRows();
+
+    std::filesystem::path const clientDbc =
+        clientDbcDirectory / "ItemDisplayInfo.dbc";
+    std::optional<std::unordered_set<uint32>> const clientIds =
+        LoadDbcIds(clientDbc, ITEM_DISPLAY_INFO_FIELD_COUNT);
+    if (!clientIds)
+    {
+      LOG_WARN("coa",
+               "Client DBC copy {} is unavailable; streaming only the "
+               "itemdisplayinfo_dbc rows",
+               clientDbc.generic_string());
+      return rows;
+    }
+
+    std::unordered_set<uint32> overriddenIds;
+    for (ItemDisplayInfoPatchRow const &row : rows)
+      overriddenIds.insert(row.Values[0]);
+
+    ClientDBC serverDisplays;
+    std::filesystem::path const serverDbc =
+        std::filesystem::path(sWorld->GetDataPath()) / "dbc" /
+        "ItemDisplayInfo.dbc";
+    if (!serverDisplays.Load(serverDbc.string(), ITEM_DISPLAY_INFO_FIELD_COUNT))
+      return rows;
+
+    for (uint32 index = 0; index < serverDisplays.GetRecordCount(); ++index) {
+      ClientDBC::Record const record = serverDisplays.GetRecord(index);
+      uint32 const displayId = record.GetUInt32(0);
+      if (clientIds->contains(displayId) || overriddenIds.contains(displayId))
+        continue;
+
+      ItemDisplayInfoPatchRow &row = rows.emplace_back();
+      std::size_t stringIndex = 0;
+      for (uint8 field = 0; field < ITEM_DISPLAY_INFO_FIELD_COUNT; ++field) {
+        if (IsItemDisplayInfoStringField(field))
+          row.Strings[stringIndex++] = std::string(record.GetString(field));
+        else
+          row.Values[field] = record.GetUInt32(field);
+      }
+    }
+
+    return rows;
+  }
+
+  static std::vector<CreatureModelPatchRow> BuildCreatureModelPatchRows() {
+    constexpr uint32 CORRUPTED_GRINNING_REAVER_MODEL = 100161;
+    constexpr uint32 GRINNING_REAVER_SOUND = 2112;
+    std::vector<CreatureModelPatchRow> rows;
+    ClientDBC clientModels;
+    std::filesystem::path const clientDbc =
+        std::filesystem::path(sWorld->GetDataPath()) / "dbc" / "CreatureModelData.dbc";
+    bool const fileLoaded = clientModels.Load(clientDbc.string(), CREATURE_MODEL_DATA_FIELD_COUNT);
+
+    std::unordered_set<uint32> fileModelIds;
+    for (uint32 index = 0; fileLoaded && index < clientModels.GetRecordCount(); ++index) {
+      ClientDBC::Record const record = clientModels.GetRecord(index);
+      uint32 const modelId = record.GetUInt32(0);
+      fileModelIds.insert(modelId);
+      CreatureModelDataEntry const *entry =
+          sCreatureModelDataStore.LookupEntry(modelId);
+      if (!entry)
+        continue;
+
+      std::array<std::pair<uint32, uint32>, 6> const serverFields = {{
+          {1, entry->Flags},
+          {4, std::bit_cast<uint32>(entry->Scale)},
+          {13, modelId == CORRUPTED_GRINNING_REAVER_MODEL
+                   ? GRINNING_REAVER_SOUND : record.GetUInt32(13)},
+          {14, std::bit_cast<uint32>(entry->CollisionWidth)},
+          {15, std::bit_cast<uint32>(entry->CollisionHeight)},
+          {16, std::bit_cast<uint32>(entry->MountHeight)}}};
+      auto const matchesClient = [&record](auto const &field) {
+        return record.GetUInt32(field.first) == field.second;
+      };
+      if (std::ranges::all_of(serverFields, matchesClient))
+        continue;
+
+      CreatureModelPatchRow &row = rows.emplace_back();
+      for (uint32 field = 0; field < CREATURE_MODEL_DATA_FIELD_COUNT; ++field)
+        if (field != CREATURE_MODEL_DATA_NAME_FIELD)
+          row.Values[field] = record.GetUInt32(field);
+      for (auto const &[field, value] : serverFields)
+        row.Values[field] = value;
+      row.ModelName = std::string(record.GetString(CREATURE_MODEL_DATA_NAME_FIELD));
+    }
+
+    QueryResult result = WorldDatabase.Query(
+        "SELECT `ID`, `Flags`, `ModelName`, `SizeClass`, `ModelScale`, `BloodID`, "
+        "`FootprintTextureID`, `FootprintTextureLength`, `FootprintTextureWidth`, "
+        "`FootprintParticleScale`, `FoleyMaterialID`, `FootstepShakeSize`, "
+        "`DeathThudShakeSize`, `SoundID`, `CollisionWidth`, `CollisionHeight`, "
+        "`MountHeight`, `GeoBoxMinX`, `GeoBoxMinY`, `GeoBoxMinZ`, `GeoBoxMaxX`, "
+        "`GeoBoxMaxY`, `GeoBoxMaxZ`, `WorldEffectScale`, `AttachedEffectScale`, "
+        "`MissileCollisionRadius`, `MissileCollisionPush`, `MissileCollisionRaise` "
+        "FROM `creaturemodeldata_dbc` ORDER BY `ID`");
+    if (!result)
+      return rows;
+
+    static constexpr std::array<uint32, 6> intFields = {0, 1, 3, 5, 6, 10};
+    do {
+      Field const *fields = result->Fetch();
+      if (fileModelIds.contains(fields[0].Get<uint32>()))
+        continue;
+
+      CreatureModelPatchRow &row = rows.emplace_back();
+      for (uint32 field = 0; field < CREATURE_MODEL_DATA_FIELD_COUNT; ++field) {
+        if (field == CREATURE_MODEL_DATA_NAME_FIELD)
+          row.ModelName = fields[field].Get<std::string>();
+        else if (std::ranges::find(intFields, field) != intFields.end() ||
+                 (field >= 11 && field <= 13))
+          row.Values[field] = static_cast<uint32>(fields[field].Get<int32>());
+        else
+          row.Values[field] = std::bit_cast<uint32>(fields[field].Get<float>());
+      }
+    } while (result->NextRow());
+
+    return rows;
+  }
+
+  static std::unordered_map<uint32, std::array<std::string, 4>> LoadCreatureDisplayTextureRows() {
+    std::unordered_map<uint32, std::array<std::string, 4>> rows;
+    QueryResult result = WorldDatabase.Query(
+        "SELECT `ID`, IFNULL(`TextureVariation_1`, ''), IFNULL(`TextureVariation_2`, ''), "
+        "IFNULL(`TextureVariation_3`, ''), IFNULL(`PortraitTextureName`, '') "
+        "FROM `creaturedisplayinfo_dbc` WHERE CONCAT(IFNULL(`TextureVariation_1`, ''), "
+        "IFNULL(`TextureVariation_2`, ''), IFNULL(`TextureVariation_3`, ''), "
+        "IFNULL(`PortraitTextureName`, '')) <> ''");
+    if (!result)
+      return rows;
+
+    do {
+      Field const *fields = result->Fetch();
+      std::array<std::string, 4> &textures = rows[fields[0].Get<uint32>()];
+      for (uint8 index = 0; index < 4; ++index)
+        textures[index] = fields[index + 1].Get<std::string>();
+    } while (result->NextRow());
+
+    return rows;
+  }
+
+  static std::unordered_map<uint32, uint8> LoadCreatureDisplayAlphaRows() {
+    std::unordered_map<uint32, uint8> rows;
+    QueryResult result = WorldDatabase.Query(
+        "SELECT `ID`, `CreatureModelAlpha` FROM `creaturedisplayinfo_dbc` "
+        "WHERE `CreatureModelAlpha` BETWEEN 1 AND 254");
+    if (!result)
+      return rows;
+
+    do {
+      Field const *fields = result->Fetch();
+      rows[fields[0].Get<uint32>()] = uint8(fields[1].Get<int32>());
+    } while (result->NextRow());
+
+    return rows;
+  }
+
+  static std::vector<ItemPatchRow>
+  BuildItemPatchRows(std::filesystem::path const &clientDbcDirectory, std::unordered_set<uint32>& sqlIds) {
+    std::vector<ItemPatchRow> rows = LoadItemPatchRows(sqlIds);
+
+    std::filesystem::path const clientDbc = clientDbcDirectory / "Item.dbc";
+    std::optional<std::unordered_set<uint32>> const clientIds =
+        LoadDbcIds(clientDbc, std::tuple_size_v<ItemPatchRow>);
+    if (!clientIds)
+    {
+      LOG_WARN("coa",
+               "Client DBC copy {} is unavailable; streaming only the item_dbc "
+               "rows",
+               clientDbc.generic_string());
+      return rows;
+    }
+
+    std::unordered_set<uint32> overriddenIds;
+    for (ItemPatchRow const &row : rows)
+      overriddenIds.insert(row[0]);
+
+    for (uint32 itemId = 0; itemId < sItemStore.GetNumRows(); ++itemId) {
+      ItemEntry const *entry = sItemStore.LookupEntry(itemId);
+      if (!entry || clientIds->contains(itemId) ||
+          overriddenIds.contains(itemId) || sqlIds.contains(itemId))
+        continue;
+
+      rows.push_back({entry->ID, entry->ClassID, entry->SubclassID,
+                      static_cast<uint32>(entry->SoundOverrideSubclassID),
+                      static_cast<uint32>(entry->Material),
+                      entry->DisplayInfoID, entry->InventoryType,
+                      entry->SheatheType});
+    }
+
+    return rows;
   }
 
   static bool IsChromaticShardRank(uint32 id)
@@ -4780,6 +6254,12 @@ private:
     }
     if (info->Id == AscensionSunCleric::Dawn)
       row.Values[4] = info->Attributes;
+    if (info->Id == AscensionSunCleric::SunStride)
+    {
+      row.Values[SPELL_ATTRIBUTES_FIELD] = info->Attributes;
+      row.Values[SPELL_ATTRIBUTES_FIELD + 1] = info->AttributesEx;
+      row.Values[SPELL_ATTRIBUTES_FIELD + 5] = info->AttributesEx5;
+    }
     if (info->Id == AscensionStormbringer::SPELL_ATMOSPHERIC_PRESSURE)
     {
       row.Values[SPELL_ATTRIBUTES_FIELD] = info->Attributes;
@@ -4793,10 +6273,22 @@ private:
       row.Values[SPELL_WIRE_SLOT(SPELL_CATEGORY_FIELD)] = 0;
       row.Values[SPELL_WIRE_SLOT(SPELL_CATEGORY_RECOVERY_TIME_FIELD)] = 0;
     }
+    if (info->Id == 520292 || info->Id == 520857)
+    {
+      row.Values[SPELL_WIRE_SLOT(SPELL_CATEGORY_FIELD)] = info->GetCategory();
+      row.Values[SPELL_WIRE_SLOT(SPELL_RECOVERY_TIME_FIELD)] = info->RecoveryTime;
+      row.Values[SPELL_WIRE_SLOT(SPELL_CATEGORY_RECOVERY_TIME_FIELD)] = info->CategoryRecoveryTime;
+    }
     if (IsChromaticShardRank(info->Id))
       row.Values[SPELL_WIRE_SLOT(SPELL_INTERRUPT_FLAGS_FIELD)] &= ~uint32(SPELL_INTERRUPT_FLAG_MOVEMENT);
+    if (info->SpellFamilyName == 27 &&
+        (info->Id == 500074 || (info->Id >= 572727 && info->Id <= 572732)) && info->RangeEntry)
+      row.Values[SPELL_WIRE_SLOT(SPELL_RANGE_INDEX_FIELD)] = info->RangeEntry->ID;
     if (info->Id == VAULT_CLIENT_SPELL)
       row.Values[SPELL_WIRE_SLOT(SPELL_VISUAL_FIELD)] = CHARGE_SPELL_VISUAL;
+    if (info->Id == GUARDIAN_STANDARD_OF_RECOVERY_AURA)
+      row.Values[SPELL_WIRE_SLOT(SPELL_EFFECT_BASE_POINTS_FIELD)] =
+          static_cast<uint32>(info->Effects[EFFECT_0].BasePoints);
     if (info->Id == TinkerReplenishmentFieldAura)
     {
       for (uint8 effect = 0; effect < 2; ++effect)
@@ -4808,13 +6300,10 @@ private:
       row.Strings[SPELL_WIRE_DESCRIPTION] = REPLENISHMENT_FIELD_DESCRIPTION;
     }
 
-    uint32 const firstRank = info->GetFirstRankSpell()->Id;
-    bool const witchHunterShot = info->SpellFamilyName == 21 && (firstRank == 804179 || firstRank == 805754);
-    if ((info->Attributes & SPELL_ATTR0_USES_RANGED_SLOT) && !info->IsAutoRepeatRangedSpell() &&
-        !witchHunterShot && info->CastTimeEntry &&
-        (info->CastTimeEntry->CastTime > 0 || !info->IsChanneled()))
-      if (uint32 const prepared = RangedPreparationCastTimeIndex(info->CastTimeEntry->CastTime))
-        row.Values[SPELL_CAST_TIME_INDEX_FIELD] = prepared;
+    if (info->CastTimeEntry &&
+        std::find(PATCH_ZG_CAST_TIME_CLIENT_SPELLS.begin(), PATCH_ZG_CAST_TIME_CLIENT_SPELLS.end(), info->Id) !=
+            PATCH_ZG_CAST_TIME_CLIENT_SPELLS.end())
+      row.Values[SPELL_WIRE_SLOT(SPELL_CAST_TIME_INDEX_FIELD)] = info->CastTimeEntry->ID;
 
     row.Values[144] = info->SpellFamilyName;
     row.Values[12] = info->Stances;
@@ -4881,7 +6370,7 @@ private:
     std::unordered_map<uint32, ClientSpellText> descriptions =
         LoadClientSpellDescriptions();
     std::unordered_set<uint32> descriptionIds;
-    for (uint32 const spellId : RANGED_PREPARATION_CLIENT_SPELLS)
+    for (uint32 const spellId : PATCH_ZG_CAST_TIME_CLIENT_SPELLS)
       Ascension::ClientSpellPatches::Instance().Register(spellId);
     Ascension::ClientSpellPatches::Instance().Register(TinkerReplenishmentFieldAura);
     for (uint32 const spellId : {801292u, 501836u, 501837u, 501838u, 501839u, 501840u, 574346u, 567543u, 567544u,
@@ -5050,7 +6539,111 @@ private:
     return descriptions;
   }
 
+  static std::vector<ItemDisplayInfoPatchRow> LoadItemDisplayInfoPatchRows() {
+    std::vector<ItemDisplayInfoPatchRow> rows;
+    QueryResult result = WorldDatabase.Query(
+        "SELECT `ID`, `ModelName_1`, `ModelName_2`, `ModelTexture_1`, "
+        "`ModelTexture_2`, `InventoryIcon_1`, `InventoryIcon_2`, "
+        "`GeosetGroup_1`, `GeosetGroup_2`, `GeosetGroup_3`, `Flags`, "
+        "`SpellVisualID`, `GroupSoundIndex`, `HelmetGeosetVis_1`, "
+        "`HelmetGeosetVis_2`, `Texture_1`, `Texture_2`, `Texture_3`, "
+        "`Texture_4`, `Texture_5`, `Texture_6`, `Texture_7`, `Texture_8`, "
+        "`ItemVisual`, `ParticleColorID` FROM `itemdisplayinfo_dbc` "
+        "ORDER BY `ID`");
+    if (!result)
+      return rows;
+
+    do {
+      Field const *fields = result->Fetch();
+      ItemDisplayInfoPatchRow &row = rows.emplace_back();
+      std::size_t stringIndex = 0;
+      for (uint8 field = 0; field < ITEM_DISPLAY_INFO_FIELD_COUNT; ++field) {
+        if (IsItemDisplayInfoStringField(field))
+          row.Strings[stringIndex++] = fields[field].Get<std::string>();
+        else
+          row.Values[field] = static_cast<uint32>(fields[field].Get<int32>());
+      }
+    } while (result->NextRow());
+
+    return rows;
+  }
+
+  static std::vector<ItemPatchRow> LoadItemPatchRows(std::unordered_set<uint32>& sqlIds) {
+    std::vector<ItemPatchRow> rows;
+    std::unordered_set<uint32> const requested = Ascension::ClientItemPatches::Instance().GetIds(true);
+    QueryResult result = WorldDatabase.Query(
+        "SELECT `ID`, `ClassID`, `SubclassID`, `Sound_Override_Subclassid`, "
+        "`Material`, `DisplayInfoID`, `InventoryType`, `SheatheType` "
+        "FROM `item_dbc` ORDER BY `ID`");
+    if (!result)
+      return rows;
+
+    do {
+      Field const *fields = result->Fetch();
+      uint32 const id = fields[0].Get<uint32>();
+      sqlIds.insert(id);
+      if (!requested.contains(id))
+        continue;
+      ItemPatchRow &row = rows.emplace_back();
+      for (std::size_t field = 0; field < row.size(); ++field)
+        row[field] = static_cast<uint32>(fields[field].Get<int32>());
+    } while (result->NextRow());
+
+    return rows;
+  }
+
+  std::vector<uint32>
+  BuildDisplayPatchRows(std::filesystem::path const &clientDbcDirectory) const {
+    std::filesystem::path const clientDbc =
+        clientDbcDirectory / "CreatureDisplayInfo.dbc";
+    std::optional<std::unordered_set<uint32>> clientDisplayIds =
+        LoadDbcIds(clientDbc, 16);
+    if (!clientDisplayIds)
+    {
+      std::filesystem::path const serverDbc =
+          std::filesystem::path(sWorld->GetDataPath()) / "dbc" / "CreatureDisplayInfo.dbc";
+      clientDisplayIds = LoadDbcIds(serverDbc, 16);
+      if (clientDisplayIds)
+        LOG_INFO("coa",
+                 "Client DBC copy {} is unavailable; streaming the display ids "
+                 "missing from the server's own {}",
+                 clientDbc.generic_string(), serverDbc.generic_string());
+    }
+    bool const haveClientSet = clientDisplayIds.has_value();
+    if (!haveClientSet)
+    {
+      LOG_WARN("coa",
+               "Client DBC copy {} is unavailable; streaming every display id "
+               "at or above {} instead of the exact missing set",
+               clientDbc.generic_string(), CUSTOM_DISPLAY_ID_FALLBACK_MIN);
+    }
+
+    std::vector<uint32> rows;
+    for (uint32 displayId = 0;
+         displayId < sCreatureDisplayInfoStore.GetNumRows(); ++displayId) {
+      if (!sCreatureDisplayInfoStore.LookupEntry(displayId))
+        continue;
+
+      if (haveClientSet)
+      {
+        if (clientDisplayIds->contains(displayId))
+          continue;
+      }
+      else if (displayId < CUSTOM_DISPLAY_ID_FALLBACK_MIN)
+      {
+        continue;
+      }
+
+      rows.push_back(displayId);
+    }
+
+    return rows;
+  }
+
   std::mutex _mutex;
+  std::unordered_map<uint32, std::unordered_set<uint32>> _sentItemRows;
+  std::unordered_map<uint32, std::unordered_set<uint32>> _sentItemSpellRows;
+  std::unordered_map<uint32, PatchRowTally> _onDemandItemRows;
   std::unordered_map<uint32, uint32> _fallbackTimers;
 
   std::mutex _cacheMutex;
@@ -5119,6 +6712,8 @@ public:
     return instance;
   }
 
+  [[nodiscard]] bool IsVanityItem(uint32 itemId) const { return _vanityItems.contains(itemId); }
+
   bool OwnsVanityItem(Player const* player, uint32 itemId) {
     std::shared_ptr<PlayerCollectionState> state = GetState(player);
     if (!state || !state->OwnedVanityItems.contains(itemId))
@@ -5143,6 +6738,7 @@ public:
     _woodworkingAppearancePatches.clear();
     _woodworkingItemAppearancePatches.clear();
     _serverPetAppearancePatches.clear();
+    _illusionAppearancePatches.clear();
     _incarnationCategories.clear();
     _petCategories.clear();
     _petTokens.clear();
@@ -5167,11 +6763,21 @@ public:
     ClientDBC appearances;
     bool appearancesLoaded =
         appearances.Load(GetClientDBCPath("Appearances.dbc"), 17);
+    std::vector<std::array<uint32, 17>> illusionCandidates;
     for (uint32 row = 0; row < appearances.GetRecordCount(); ++row) {
       ClientDBC::Record record = appearances.GetRecord(row);
       uint32 appearanceId = record.GetUInt32(0);
       if (!appearanceId)
         continue;
+
+      if (record.GetString(2) == "APPEARANCE_DISPLAY_TYPE_ITEM_ENCHANT" && record.GetUInt32(8))
+      {
+        std::array<uint32, 17> patch{};
+        for (uint32 field = 0; field < patch.size(); ++field)
+          patch[field] = record.GetUInt32(field);
+        patch[2] = 0;
+        illusionCandidates.push_back(patch);
+      }
 
       uint32 displayId = record.GetUInt32(3);
       _appearances[appearanceId] =
@@ -5246,6 +6852,12 @@ public:
           items.push_back(itemId);
       }
     }
+    for (auto& patch : illusionCandidates)
+      if (_itemSetItems.contains(patch[8]))
+      {
+        patch[8] = 0;
+        _illusionAppearancePatches.push_back(patch);
+      }
 
     ClientDBC vanity;
     bool vanityLoaded =
@@ -5372,6 +6984,7 @@ public:
     }
 
     SendWoodworkingAppearanceCatalog(player);
+    SendIllusionAppearancePatches(player);
 
     std::shared_ptr<PlayerCollectionState> state = TakeLoginState(player);
     if (!state)
@@ -5903,6 +7516,12 @@ public:
         }
     }
 
+  static bool IsFishingPole(ItemTemplate const* proto)
+  {
+    return proto && proto->Class == ITEM_CLASS_WEAPON &&
+           proto->SubClass == ITEM_SUBCLASS_WEAPON_FISHING_POLE;
+  }
+
   void OnVisibleItemSet(Player *player, uint8 slot, Item *item) {
     if (!item)
       return;
@@ -5911,13 +7530,17 @@ public:
     if (!state)
       return;
 
+    bool const equippedFishingPole = IsFishingPole(item->GetTemplate());
     uint8 itemCategoryId = AppearanceCategoryForEquipmentSlot(slot);
     if (itemCategoryId)
     {
       uint32 appearanceId = state->ActiveAppearances[itemCategoryId];
       auto appearanceItr = _appearances.find(appearanceId);
       if (appearanceItr != _appearances.end() &&
-          appearanceItr->second.SourceItem) {
+          appearanceItr->second.SourceItem &&
+          (!equippedFishingPole ||
+           IsFishingPole(sObjectMgr->GetItemTemplate(appearanceItr->second.SourceItem))))
+      {
         player->SetUInt32Value(PLAYER_VISIBLE_ITEM_1_ENTRYID + slot * 2,
                                appearanceItr->second.SourceItem);
         if (state->CollectedAppearances.contains(appearanceId) &&
@@ -5925,6 +7548,9 @@ public:
           sScriptMgr->OnPlayerCoAProgress(player, CoAProgressEvent::Transmogrified, appearanceId);
       }
     }
+
+    if (equippedFishingPole)
+      return;
 
     uint8 effectCategoryId = WeaponEffectCategoryForEquipmentSlot(slot);
     if (!effectCategoryId || !state->CanSeeSpellAppearances)
@@ -6626,6 +8252,19 @@ private:
         _sentWoodworkingItems[player->GetGUID().GetCounter()] = std::move(sent);
     }
 
+    void SendIllusionAppearancePatches(Player* player)
+    {
+        for (auto const& row : _illusionAppearancePatches)
+        {
+            WorldPacket packet(SMSG_PATCH_APPEARANCES,
+                17 * sizeof(uint32) + sizeof("APPEARANCE_DISPLAY_TYPE_ITEM_ENCHANT"));
+            for (uint32 field : row)
+                packet << field;
+            packet << "APPEARANCE_DISPLAY_TYPE_ITEM_ENCHANT";
+            player->GetSession()->SendPacket(&packet);
+        }
+    }
+
 public:
     void SendWoodworkingItemAppearanceOnDemand(Player* player, uint32 itemId)
     {
@@ -6831,60 +8470,101 @@ private:
     return node.empty() ? nullptr : std::move(node.mapped());
   }
 
-  void LoadPlayerState(Player *player, PlayerCollectionState &state) {
-    uint32 accountId = state.AccountId;
-    uint32 characterGuid = player->GetGUID().GetCounter();
+  void LoadPlayerState(Player* player, PlayerCollectionState& state)
+  {
+    uint32 const accountId = state.AccountId;
+    uint32 const characterGuid = player->GetGUID().GetCounter();
 
-    if (QueryResult result = CharacterDatabase.Query(
-            "SELECT `appearance_id` FROM `account_appearance_collection` WHERE "
-            "`account_id` = {}",
-            accountId)) {
-      do {
-        state.CollectedAppearances.insert(result->Fetch()[0].Get<uint32>());
+    auto const loadCollectedAppearances = [&state](auto result)
+    {
+      if (!result)
+        return;
+
+      do
+      {
+        Field* fields = result->Fetch();
+        state.CollectedAppearances.insert(fields[0].Get<uint32>());
       } while (result->NextRow());
-    }
+    };
 
-    if (QueryResult result = CharacterDatabase.Query(
-            "SELECT `category_id`, `appearance_id` FROM `character_appearance` "
-            "WHERE `guid` = {}",
-            characterGuid)) {
-      do {
-        Field *fields = result->Fetch();
-        uint32 categoryId = fields[0].Get<uint32>();
+    auto const loadActiveAppearances = [&state](auto result)
+    {
+      if (!result)
+        return;
+
+      do
+      {
+        Field* fields = result->Fetch();
+        uint32 const categoryId = fields[0].Get<uint8>();
         if (categoryId < APPEARANCE_CATEGORY_COUNT)
           state.ActiveAppearances[categoryId] = fields[1].Get<uint32>();
       } while (result->NextRow());
-    }
+    };
 
-    if (QueryResult result = CharacterDatabase.Query(
-            "SELECT `name`, `appearances` FROM `character_appearance_outfit` "
-            "WHERE `guid` = {}",
-            characterGuid)) {
-      do {
-        Field *fields = result->Fetch();
-        std::vector<uint32> &outfit = state.Outfits[fields[0].Get<std::string>()];
+    auto const loadOutfits = [&state](auto result)
+    {
+      if (!result)
+        return;
+
+      do
+      {
+        Field* fields = result->Fetch();
+        std::vector<uint32>& outfit = state.Outfits[fields[0].Get<std::string>()];
         std::string const appearances = fields[1].Get<std::string>();
         for (std::string_view token : Acore::Tokenize(appearances, ' ', false))
           outfit.push_back(Acore::StringTo<uint32>(token).value_or(0));
       } while (result->NextRow());
-    }
+    };
 
-    if (QueryResult result = CharacterDatabase.Query(
-            "SELECT `can_see_item`, `can_see_spell` FROM "
-            "`character_appearance_settings` WHERE `guid` = {}",
-            characterGuid)) {
-      Field *fields = result->Fetch();
+    auto const loadSettings = [&state](auto result)
+    {
+      if (!result)
+        return;
+
+      Field* fields = result->Fetch();
       state.CanSeeItemAppearances = fields[0].Get<uint8>() != 0;
       state.CanSeeSpellAppearances = fields[1].Get<uint8>() != 0;
-    }
+    };
 
-    if (QueryResult result = CharacterDatabase.Query(
-            "SELECT `item_id` FROM `account_vanity_collection` WHERE "
-            "`account_id` = {}",
-            accountId)) {
-      do {
-        state.OwnedVanityItems.insert(result->Fetch()[0].Get<uint32>());
+    auto const loadVanityItems = [&state](auto result)
+    {
+      if (!result)
+        return;
+
+      do
+      {
+        Field* fields = result->Fetch();
+        state.OwnedVanityItems.insert(fields[0].Get<uint32>());
       } while (result->NextRow());
+    };
+
+    if (CoALoginPrefetchData* prefetch = player->CustomData.Get<CoALoginPrefetchData>(CoALoginPrefetchKey);
+        prefetch && prefetch->loaded && !prefetch->collectionConsumed)
+    {
+      prefetch->collectionConsumed = true;
+      loadCollectedAppearances(std::move(prefetch->accountAppearances));
+      loadActiveAppearances(std::move(prefetch->characterAppearances));
+      loadOutfits(std::move(prefetch->characterAppearanceOutfits));
+      loadSettings(std::move(prefetch->characterAppearanceSettings));
+      loadVanityItems(std::move(prefetch->accountVanityItems));
+    }
+    else
+    {
+      loadCollectedAppearances(CharacterDatabase.Query(
+          "SELECT `appearance_id` FROM `account_appearance_collection` WHERE `account_id` = {}",
+          accountId));
+      loadActiveAppearances(CharacterDatabase.Query(
+          "SELECT `category_id`, `appearance_id` FROM `character_appearance` WHERE `guid` = {}",
+          characterGuid));
+      loadOutfits(CharacterDatabase.Query(
+          "SELECT `name`, `appearances` FROM `character_appearance_outfit` WHERE `guid` = {}",
+          characterGuid));
+      loadSettings(CharacterDatabase.Query(
+          "SELECT `can_see_item`, `can_see_spell` FROM `character_appearance_settings` WHERE `guid` = {}",
+          characterGuid));
+      loadVanityItems(CharacterDatabase.Query(
+          "SELECT `item_id` FROM `account_vanity_collection` WHERE `account_id` = {}",
+          accountId));
     }
 
     GrantStarterVanityItems(player, state);
@@ -6999,8 +8679,15 @@ private:
     player->SendDirectMessage(&learned);
   }
 
+  static void LogVanityCollect(Player *player, uint32 itemId) {
+    CoAEconomyRow row;
+    row.event = CoAEconomyEvent::VanityCollect;
+    row.itemEntry = itemId;
+    CoAEconomyLog::Queue(player, row);
+  }
+
   void CollectItem(Player *player, PlayerCollectionState &state, uint32 itemId,
-                   bool notifyClient, bool bound) {
+                   bool notifyClient, bool bound, bool storePurchase = false) {
     CollectItemAppearance(player, state, itemId, notifyClient);
 
     if (bound && _vanityItems.contains(itemId))
@@ -7018,6 +8705,8 @@ private:
       stmt->SetData(0, state.AccountId);
       stmt->SetData(1, itemId);
       CharacterDatabase.Execute(stmt);
+      if (!storePurchase)
+        LogVanityCollect(player, itemId);
 
       if (notifyClient)
         SendVanityCollectionAdded(player, itemId);
@@ -7029,6 +8718,8 @@ private:
       stmt->SetData(0, state.AccountId);
       stmt->SetData(1, itemId);
       CharacterDatabase.Execute(stmt);
+      if (!storePurchase)
+        LogVanityCollect(player, itemId);
 
       if (notifyClient)
         SendVanityCollectionAdded(player, itemId);
@@ -7391,7 +9082,13 @@ private:
         }
 
         player->DestroyItemCount(VANITY_BAZAAR_TOKEN_ITEM, cost, true);
-        CollectItem(player, *state, itemId, true, true);
+        CollectItem(player, *state, itemId, true, true, true);
+        CoAEconomyRow row;
+        row.event = CoAEconomyEvent::VanityStoreBuy;
+        row.itemEntry = itemId;
+        row.itemCount = 1;
+        row.tokens = -int32(cost);
+        CoAEconomyLog::Queue(player, row);
         LOG_INFO("coa", "{} bought vanity item {} for {} Bazaar Tokens", player->GetName(), itemId, cost);
     }
 
@@ -7428,6 +9125,13 @@ private:
         {
             bought->SetBinding(true);
             player->SendNewItem(bought, 1, true, false);
+            CoAEconomyRow row;
+            row.event = CoAEconomyEvent::VanityStoreBuy;
+            row.itemEntry = itemId;
+            row.itemGuid = bought->GetGUID().GetCounter();
+            row.itemCount = 1;
+            row.tokens = -int32(cost);
+            CoAEconomyLog::Queue(player, row);
         }
 
         LOG_INFO("coa", "{} bought consumable vanity item {} for {} Bazaar Tokens", player->GetName(), itemId, cost);
@@ -7886,6 +9590,7 @@ private:
   std::vector<uint32> _allVanityItemIds;
     std::vector<std::array<uint32, 17>> _woodworkingAppearancePatches;
   std::vector<std::array<uint32, 17>> _serverPetAppearancePatches;
+    std::vector<std::array<uint32, 17>> _illusionAppearancePatches;
     std::vector<std::array<uint32, 3>> _woodworkingItemAppearancePatches;
     std::mutex _woodworkingRowMutex;
     std::unordered_map<uint32, std::unordered_set<uint32>> _sentWoodworkingItems;
@@ -8175,9 +9880,22 @@ class AscensionCompatServerScript : public ServerScript {
 public:
   AscensionCompatServerScript()
       : ServerScript("AscensionCompatServerScript",
-                     {SERVERHOOK_CAN_PACKET_RECEIVE_EARLY, SERVERHOOK_CAN_PACKET_RECEIVE})
+                     {SERVERHOOK_CAN_PACKET_RECEIVE_EARLY, SERVERHOOK_CAN_PACKET_RECEIVE,
+                         SERVERHOOK_CAN_PACKET_SEND})
   {
   }
+
+    bool CanPacketSend(WorldSession* session, WorldPacket const& packet) override
+    {
+        if (packet.GetOpcode() != SMSG_ITEM_QUERY_SINGLE_RESPONSE || packet.size() < sizeof(uint32))
+            return true;
+
+        Player* player = session ? session->GetPlayer() : nullptr;
+        if (player && player->IsInWorld() &&
+            ascensionCompatConfig.GetConfigValue<bool>(AscensionCompatConfig::ENABLED))
+            AscensionDisplayPatchService::Instance().SendItemRowOnDemand(player, packet.read<uint32>(0));
+        return true;
+    }
 
     [[nodiscard]] bool CanPacketReceive(WorldSession* session, WorldPacket const& packet) override
     {
@@ -8322,6 +10040,9 @@ public:
       AscensionCollectionService& service = AscensionCollectionService::Instance();
       service.SendRealmInfo(session);
       service.SendSecureAddonList(session);
+      if (session && !session->IsBot() &&
+          ascensionCompatConfig.GetConfigValue<bool>(AscensionCompatConfig::SEND_DISPLAY_PATCHES))
+        SendAscensionClientDbcStream(session);
     }
 
     uint32 firstOpcode = ascensionCompatConfig.GetConfigValue<uint32>(
@@ -9061,30 +10782,50 @@ public:
     }
 
   void OnPlayerLearnSpell(Player *player, uint32 spellId) override {
-    if (ascensionCompatConfig.GetConfigValue<bool>(AscensionCompatConfig::ENABLED) &&
-        IsAscensionCustomClass(player) && !AscensionWildcard::IsWildcardHero(player) &&
+    if (!ascensionCompatConfig.GetConfigValue<bool>(AscensionCompatConfig::ENABLED))
+      return;
+
+    auto& service = AscensionClassService::Instance();
+    if (IsAscensionCustomClass(player) && !AscensionWildcard::IsWildcardHero(player) &&
         std::find(AscensionWildcard::SPECIALIZATION_SWAP_SPELLS.begin(),
                   AscensionWildcard::SPECIALIZATION_SWAP_SPELLS.end(), spellId) !=
             AscensionWildcard::SPECIALIZATION_SWAP_SPELLS.end())
-      AscensionClassService::Instance().SendActiveSlot(player);
+      service.SendActiveSlot(player);
 
-    if (ascensionCompatConfig.GetConfigValue<bool>(AscensionCompatConfig::ENABLED) &&
-        (spellId == 712325 || spellId == 712389 || spellId == 521211))
-      SynchronizeAscensionRunemasterEchoes(player,
-          AscensionClassService::Instance().GetActiveSpecialization(player));
+    AscensionClassService::ActiveBatch* batch = service.ActiveBatchFor(player);
+    if (spellId == 712325 || spellId == 712389 || spellId == 521211)
+    {
+      if (batch)
+        batch->echoesDirty = true;
+      else
+        SynchronizeAscensionRunemasterEchoes(player, service.GetActiveSpecialization(player));
+    }
 
-    if (ascensionCompatConfig.GetConfigValue<bool>(AscensionCompatConfig::ENABLED) &&
-        AscensionClassService::Instance().AffectsTaughtAbilities(spellId))
-      AscensionClassService::Instance().SynchronizeTaughtAbilities(player);
+    if (service.AffectsTaughtAbilities(spellId))
+    {
+      if (batch)
+        batch->taughtDirty = true;
+      else
+        service.SynchronizeTaughtAbilities(player);
+    }
 
-    if (ascensionCompatConfig.GetConfigValue<bool>(AscensionCompatConfig::ENABLED) &&
-        AscensionClassService::Instance().AffectsTalentReplacements(spellId))
-      AscensionClassService::Instance().SynchronizeTalentReplacements(player);
+    if (service.AffectsTalentReplacements(spellId))
+    {
+      if (batch && !service.IsReplacementOriginalSpell(spellId))
+        batch->replacementsDirty = true;
+      else
+        service.SynchronizeTalentReplacements(player);
+    }
 
-    if (ascensionCompatConfig.GetConfigValue<bool>(
-            AscensionCompatConfig::ENABLED) &&
-        AscensionClassService::Instance().AffectsProficiencies(spellId))
-      AscensionClassService::Instance().SynchronizeProficiencies(player);
+    if (service.AffectsProficiencies(spellId))
+    {
+      if (batch)
+        batch->proficienciesDirty = true;
+      else
+        service.SynchronizeProficiencies(player);
+    }
+
+    AscensionDisplayPatchService::Instance().SendLearnedRecipeItemRows(player, spellId);
   }
 
     void OnPlayerLearnTrainerSpell(Player* player, Creature*, uint32 spellId) override
@@ -9095,32 +10836,59 @@ public:
     }
 
   void OnPlayerForgotSpell(Player *player, uint32 spellId) override {
+    auto& service = AscensionClassService::Instance();
+    AscensionClassService::ActiveBatch* batch = service.ActiveBatchFor(player);
     if (spellId == 537218)
-      RemoveAscensionPrimalistWeapons(player);
-    if (ascensionCompatConfig.GetConfigValue<bool>(AscensionCompatConfig::ENABLED) && spellId == 712325)
-      AscensionClassService::ReconcileRunemasterFists(player,
-          AscensionClassService::Instance().GetActiveSpecialization(player));
-
-    if (ascensionCompatConfig.GetConfigValue<bool>(AscensionCompatConfig::ENABLED) &&
-        (spellId == 712325 || spellId == 712389 || spellId == 521211))
-      SynchronizeAscensionRunemasterEchoes(player,
-          AscensionClassService::Instance().GetActiveSpecialization(player));
-
-    if (ascensionCompatConfig.GetConfigValue<bool>(AscensionCompatConfig::ENABLED) &&
-        AscensionClassService::Instance().AffectsTaughtAbilities(spellId))
-      AscensionClassService::Instance().SynchronizeTaughtAbilities(player);
-
-    if (ascensionCompatConfig.GetConfigValue<bool>(AscensionCompatConfig::ENABLED) &&
-        AscensionClassService::Instance().AffectsTalentReplacements(spellId))
     {
-      player->SetTemporarySpellReplacement(spellId, 0);
-      AscensionClassService::Instance().SynchronizeTalentReplacements(player);
+      if (batch)
+        batch->primalistDirty = true;
+      else
+        RemoveAscensionPrimalistWeapons(player);
     }
 
-    if (ascensionCompatConfig.GetConfigValue<bool>(
-            AscensionCompatConfig::ENABLED) &&
-        AscensionClassService::Instance().AffectsProficiencies(spellId))
-      AscensionClassService::Instance().SynchronizeProficiencies(player);
+    if (!ascensionCompatConfig.GetConfigValue<bool>(AscensionCompatConfig::ENABLED))
+      return;
+
+    if (spellId == 712325)
+    {
+      if (batch)
+        batch->fistsDirty = true;
+      else
+        AscensionClassService::ReconcileRunemasterFists(player, service.GetActiveSpecialization(player));
+    }
+
+    if (spellId == 712325 || spellId == 712389 || spellId == 521211)
+    {
+      if (batch)
+        batch->echoesDirty = true;
+      else
+        SynchronizeAscensionRunemasterEchoes(player, service.GetActiveSpecialization(player));
+    }
+
+    if (service.AffectsTaughtAbilities(spellId))
+    {
+      if (batch)
+        batch->taughtDirty = true;
+      else
+        service.SynchronizeTaughtAbilities(player);
+    }
+
+    if (service.AffectsTalentReplacements(spellId))
+    {
+      player->SetTemporarySpellReplacement(spellId, 0);
+      if (batch && !service.IsReplacementOriginalSpell(spellId))
+        batch->replacementsDirty = true;
+      else
+        service.SynchronizeTalentReplacements(player);
+    }
+
+    if (service.AffectsProficiencies(spellId))
+    {
+      if (batch)
+        batch->proficienciesDirty = true;
+      else
+        service.SynchronizeProficiencies(player);
+    }
   }
 
     void OnPlayerAfterSpecSlotChanged(Player* player, uint8) override
@@ -9216,6 +10984,7 @@ public:
   void OnPlayerStoreNewItem(Player *player, Item *item,
                             uint32) override {
     AscensionCollectionService::Instance().OnItemObtained(player, item);
+    SendObtainedItemPatchRow(player, item);
     if (item && player->IsInWorld())
       AscensionCollectionService::Instance().SendWoodworkingItemAppearanceOnDemand(player, item->GetEntry());
     if (item && player->IsInWorld() &&
@@ -9229,8 +10998,15 @@ public:
   void OnPlayerCreateItem(Player *player, Item *item,
                            uint32) override {
     AscensionCollectionService::Instance().OnItemObtained(player, item);
+    SendObtainedItemPatchRow(player, item);
     if (item && player->IsInWorld())
       AscensionCollectionService::Instance().SendWoodworkingItemAppearanceOnDemand(player, item->GetEntry());
+  }
+
+  static void SendObtainedItemPatchRow(Player *player, Item const *item) {
+    if (item && player->IsInWorld() &&
+        ascensionCompatConfig.GetConfigValue<bool>(AscensionCompatConfig::ENABLED))
+      AscensionDisplayPatchService::Instance().SendItemRowOnDemand(player, item->GetEntry());
   }
 
   Optional<bool> OnPlayerIsClass(Player const *player, Classes playerClass,
@@ -9580,9 +11356,23 @@ public:
                 case 40120:
                     spellInfo->AttributesEx4 |= SPELL_ATTR4_ONLY_FLYING_AREAS;
                     break;
-                case 256779:
+                case 256476:
+                {
+                    constexpr uint32 TwentyYardRange = 3;
+                    constexpr uint32 TwentyYardRadius = 9;
                     spellInfo->AttributesEx5 |= SPELL_ATTR5_AI_DOESNT_FACE_TARGET;
+                    spellInfo->RangeEntry = sSpellRangeStore.LookupEntry(TwentyYardRange);
+                    spellInfo->Effects[EFFECT_0].RadiusEntry = sSpellRadiusStore.LookupEntry(TwentyYardRadius);
+                    spellInfo->Effects[EFFECT_1].RadiusEntry = sSpellRadiusStore.LookupEntry(TwentyYardRadius);
                     break;
+                }
+                case 256779:
+                {
+                    constexpr uint32 TenYardRadius = 13;
+                    spellInfo->AttributesEx5 |= SPELL_ATTR5_AI_DOESNT_FACE_TARGET;
+                    spellInfo->Effects[EFFECT_0].RadiusEntry = sSpellRadiusStore.LookupEntry(TenYardRadius);
+                    break;
+                }
                 case 979871:
                 case 979872:
                     if (spellInfo->Effects[EFFECT_2].Effect == SPELL_EFFECT_APPLY_AURA &&
@@ -9601,6 +11391,14 @@ public:
                 case 804704:
                     spellInfo->AttributesEx6 &= ~SPELL_ATTR6_DO_NOT_CHAIN_TO_CROWD_CONTROLLED_TARGETS;
                     break;
+                case SPELL_PERSONAL_BANK:
+                case SPELL_CELESTIAL_PERSONAL_BANK:
+                case SPELL_REALM_BANK:
+                case 524835:
+                    spellInfo->Effects[EFFECT_0].TargetA = SpellImplicitTargetInfo(TARGET_UNIT_CASTER);
+                    spellInfo->Effects[EFFECT_0].TargetB = SpellImplicitTargetInfo(0);
+                    spellInfo->AttributesCu |= SPELL_ATTR0_CU_NO_PVP_FLAG;
+                    break;
                 default:
                     break;
             }
@@ -9611,6 +11409,7 @@ public:
             ApplyAscensionPrimalistEarthshapingContracts(spellInfo);
             ApplyAscensionPrimalistSpiritBeastContract(spellInfo);
             ApplyAscensionPrimalistWeaponsContract(spellInfo);
+            ApplyAscensionFiregutEmblemContract(spellInfo);
             ApplyAscensionRunemasterTalentContracts(spellInfo);
             ApplyAscensionManuscriptionContracts(spellInfo);
             ApplyAscensionRunemasterTravelContracts(spellInfo);
@@ -9685,6 +11484,7 @@ public:
   void OnStartup() override {
     ReportLegacyItemTemplateTable();
     AscensionCompatData::LoadCoATalentData();
+    AscensionClassService::Instance().WarmupProgressionTables();
     if (!ascensionCompatConfig.GetConfigValue<bool>(
             AscensionCompatConfig::ENABLED))
       return;
@@ -9696,6 +11496,7 @@ public:
     bool dataLoaded =
         AscensionCollectionService::Instance().LoadClientData();
     AscensionDisplayPatchService::Instance().Initialize();
+    LoadAscensionClientDbcStream();
     AscensionResourceService::Instance().ValidateDefinitions();
     LOG_INFO("coa",
              "Ascension compatibility enabled; consuming extension opcodes "
@@ -10607,9 +12408,12 @@ bool AscensionIncarnation::HasActiveFormIncarnation(Player* player)
         AscensionCollectionService::Instance().GetActiveFormIncarnation(player, player->GetShapeshiftForm());
 }
 
-std::vector<WorldPacket> AscensionClientFileSpellRows()
+namespace AscensionDisplayPatch
 {
-    return AscensionDisplayPatchService::Instance().ClientFileSpellRows();
+void ResendSkillLineAbilityRows(Player* player, uint32 spellId)
+{
+    AscensionDisplayPatchService::Instance().ResendSkillLineAbilityRows(player, spellId);
+}
 }
 
 AscensionVanityOwnership::TestOverride::TestOverride(bool unlockAll, std::string const& starterItems)
@@ -10712,19 +12516,21 @@ uint32 ForgetAscensionClassTalents(Player* player)
     if (!player || !IsAscensionCustomClass(player))
         return 0;
 
-    uint32 removed = 0;
-    for (AscensionCompatData::CoATalentEntry const& entry : AscensionCompatData::CoATalentEntries)
-    {
-        if (entry.ClassId != player->getClass())
-            continue;
+    AscensionClassService::ClassProgressionIndex const* cls =
+        AscensionClassService::ClassIndex(player->getClass());
+    if (!cls)
+        return 0;
 
-        for (uint32 spellId : entry.SpellIds)
+    AscensionClassService::ProgressionBatchScope batch(AscensionClassService::Instance(), player, false);
+    uint32 removed = 0;
+    for (AscensionCompatData::CoATalentEntry const* entry : cls->allTalents)
+        for (uint32 spellId : entry->SpellIds)
             if (spellId && player->HasSpell(spellId))
             {
                 player->removeSpell(spellId, SPEC_MASK_ALL, false);
                 ++removed;
             }
-    }
+    batch.Flush();
 
     for (uint32 const tree : { uint32(0), GetAscensionActiveSpecialization(player) })
         if (player->FindPlayerSettings(AscensionClassService::BuildSetting(player, tree)))
@@ -10815,13 +12621,18 @@ bool SetAscensionTalentRank(Player* player, uint32 entryId, uint32 rank)
     if (rank > 0 && (!selectedSpellId || !sSpellMgr->GetSpellInfo(selectedSpellId)))
         return false;
 
+    AscensionClassService::ProgressionBatchScope batch(AscensionClassService::Instance(), player, true);
     if (rank > 0 && freeChoiceGroup)
-        for (auto const& other : AscensionCompatData::CoATalentEntries)
-            if (other.ClassId == player->getClass() && other.SpecId == entry->SpecId && other.EntryId != entryId &&
-                AscensionClassService::GetSelectableFreeGroup(other.EntryId) == freeChoiceGroup)
-                for (uint32 spellId : other.SpellIds)
-                    if (spellId && player->HasSpell(spellId))
-                        player->removeSpell(spellId, SPEC_MASK_ALL, false);
+    {
+        if (AscensionClassService::ClassProgressionIndex const* cls =
+                AscensionClassService::ClassIndex(player->getClass()))
+            for (AscensionCompatData::CoATalentEntry const* other : cls->selectableFreeTalents)
+                if (other->SpecId == entry->SpecId && other->EntryId != entryId &&
+                    AscensionClassService::GetSelectableFreeGroup(other->EntryId) == freeChoiceGroup)
+                    for (uint32 spellId : other->SpellIds)
+                        if (spellId && player->HasSpell(spellId))
+                            player->removeSpell(spellId, SPEC_MASK_ALL, false);
+    }
 
     AscensionClassService::SelectSharedEntryRank(player, *entry, rank);
     for (uint32 spellId : entry->SpellIds)
@@ -10832,7 +12643,7 @@ bool SetAscensionTalentRank(Player* player, uint32 entryId, uint32 rank)
     if (rank > 0)
         player->learnSpell(selectedSpellId, false);
 
-    AscensionClassService::Instance().SynchronizeProgression(player);
+    batch.Flush();
     return true;
 }
 
@@ -10942,6 +12753,15 @@ void AppendConfiguredClientConfigs(AscensionClientConfig& config) {
 
 void AddAscensionCompatScripts() {
   MountDisplayFallback::Owner.store(&CollectionMountDisplay, std::memory_order_relaxed);
+  Ascension::ClientItemPatches::Instance().Register(ITEM_HEARTWOOD_KEY);
+  Ascension::ClientItemPatches::Instance().Register(ITEM_CUIRBOULLI_BOOTS);
+  Ascension::ClientItemPatches::Instance().Register(ITEM_RED_RIBBONED_WRAPPING_PAPER);
+  Ascension::ClientItemPatches::Instance().Register(ITEM_ASHEN_TABLET);
+  Ascension::ClientItemPatches::Instance().Register(ITEM_KEEPERS_SCROLL_AMANTHUL);
+  for (uint32 itemId : BUSHCRAFT_CRAFTED_ITEMS)
+    Ascension::ClientItemPatches::Instance().Register(itemId);
+  for (uint32 itemId : GOBLIN_SALVAGE_QUEST_ITEMS)
+    Ascension::ClientItemPatches::Instance().Register(itemId);
   RegisterAscensionClientConfig([](AscensionClientConfig& config) {
     config.Booleans.emplace_back("CONFIG_CHARACTER_ADVANCEMENT_BUILD_INSPECT_ENABLED", true);
     config.Booleans.emplace_back("CONFIG_THROWN_WEAPON_APPEARANCES_ENABLED",
@@ -10981,4 +12801,9 @@ void AddAscensionCompatScripts() {
   new AscensionCompatWorldScript();
   new AscensionCompatAllCreatureScript();
   new AscensionCompatPetScript();
+}
+
+bool IsAscensionVanityItem(uint32 itemId)
+{
+  return AscensionCollectionService::Instance().IsVanityItem(itemId);
 }

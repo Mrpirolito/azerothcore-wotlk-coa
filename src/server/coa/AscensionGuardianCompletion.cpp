@@ -1,5 +1,6 @@
 /* Copyright (C) 2016+ AzerothCore, GNU AGPL v3. */
 
+#include "AscensionBattlegroundCombat.h"
 #include "AscensionGuardianCompletion.h"
 #include "AscensionClientSpellPatches.h"
 #include "GridNotifiers.h"
@@ -98,7 +99,8 @@ public:
         else if (!index && id == 573212)
             value += player->GetUInt32Value(PLAYER_FIELD_COMBAT_RATING_1 + CR_DEFENSE_SKILL) * 0.2f;
         else if (!index && id == 803131)
-            value += player->GetStat(STAT_STAMINA) * 0.0375f;
+            value += AscensionBattlegroundCombat::StatTermReader(const_cast<Player*>(player), info, index)
+                .Stat(STAT_STAMINA) * 0.0375f;
         else if (!index && id == 707140)
             value += player->GetStat(STAT_STAMINA) * 0.1f + player->GetTotalAttackPowerValue(BASE_ATTACK) * 0.11f;
         else if (!index && id == 520651)
@@ -251,6 +253,9 @@ void AscensionGuardian::ApplyContracts(SpellInfo* info)
     uint32 id = info->Id;
     if (id == 802629)
         info->PowerType = POWER_ENERGY;
+    if (id == 504151 && info->Effects[EFFECT_1].ApplyAuraName == SPELL_AURA_PERIODIC_ENERGIZE &&
+        info->Effects[EFFECT_1].MiscValue == POWER_ENERGY)
+        info->Effects[EFFECT_1].ApplyAuraName = SPELL_AURA_OBS_MOD_POWER;
     if (id == 803738)
         for (auto& effect : info->Effects)
             if (effect.Effect == SPELL_EFFECT_TITAN_GRIP)
@@ -330,6 +335,7 @@ void AscensionGuardian::ApplyContracts(SpellInfo* info)
 
 void AddAscensionGuardianCompletionScripts()
 {
+    Ascension::ClientSpellPatches::Instance().Register(500266);
     Ascension::ClientSpellPatches::Instance().Register(500673);
     new guardian_scaling();
     RegisterSpellScript(aura_ascension_guardian_lifecycle);
