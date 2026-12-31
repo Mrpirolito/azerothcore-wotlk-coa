@@ -12,10 +12,10 @@
   "steps": [
     {"action": "wait", "ms": 2000},
     {"action": "assert", "label": "CONTROL: his Scepter of the Gate Warden still drops", "actor": "opener",
-     "metric": "creature_loot_item_rate", "entry": 64600, "item": 17243, "rolls": 20000, "min": 5},
+     "metric": "creature_loot_item_rate", "entry": 64600, "item": 17243, "rolls": 20000, "min": 8, "max": 12},
     {"action": "assert", "label": "The other musket copy 122883 never drops", "actor": "opener",
      "metric": "creature_loot_item_rate", "entry": 64600, "item": 122883, "equals": 0},
     {"action": "assert", "label": "Setis drops the Musket of the Gate Warden 17303", "actor": "opener",
-     "metric": "creature_loot_item_rate", "entry": 64600, "item": 17303, "rolls": 20000, "min": 5}
+     "metric": "creature_loot_item_rate", "entry": 64600, "item": 17303, "rolls": 20000, "min": 8, "max": 12}
   ]
 }
